@@ -33,6 +33,7 @@ const (
 	PermPlatformTenantUpdate     = "platform.tenant.update"
 	PermPlatformTenantDeactivate = "platform.tenant.deactivate"
 	PermPlatformTenantReactivate = "platform.tenant.reactivate"
+	PermPlatformUserCreate       = "platform.user.create"
 	PermPlatformUserRead         = "platform.user.read"
 	PermPlatformUserDeactivate   = "platform.user.deactivate"
 	PermPlatformUserReactivate   = "platform.user.reactivate"
@@ -80,6 +81,7 @@ var CanonicalCatalog = map[string]Scope{
 	PermPlatformTenantUpdate:     ScopePlatform,
 	PermPlatformTenantDeactivate: ScopePlatform,
 	PermPlatformTenantReactivate: ScopePlatform,
+	PermPlatformUserCreate:       ScopePlatform,
 	PermPlatformUserRead:         ScopePlatform,
 	PermPlatformUserDeactivate:   ScopePlatform,
 	PermPlatformUserReactivate:   ScopePlatform,

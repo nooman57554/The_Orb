@@ -7,6 +7,7 @@ WHERE name IN (
     'platform.tenant.update',
     'platform.tenant.deactivate',
     'platform.tenant.reactivate',
+    'platform.user.create',
     'platform.user.read',
     'platform.user.deactivate',
     'platform.user.reactivate',

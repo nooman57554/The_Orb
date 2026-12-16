@@ -45,6 +45,12 @@ VALUES
     'Reactivate tenants'
 ),
 (
+    '01a0f2c7-fc19-7935-b482-79363f85a735',
+    'platform.user.create',
+    'platform',
+    'Create global users across platform'
+),
+(
     '01a0f2c7-fc19-7926-b482-79363f85a726',
     'platform.user.read',
     'platform',

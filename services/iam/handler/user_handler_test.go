@@ -996,3 +996,143 @@ func TestUserHandler_CreateUser_ConcurrentRegistration_Conflict(t *testing.T) {
 		t.Errorf("expected %d conflict responses, got %d", concurrency-1, conflictCount)
 	}
 }
+
+func TestUserHandler_CreateUser_RouteAuthorization(t *testing.T) {
+	f := setupHandlerFixture(t)
+
+	platformAdmin := &model.User{ID: uuid.New(), Email: "padmin@example.com", Status: "active"}
+	plainUser := &model.User{ID: uuid.New(), Email: "member@example.com", Status: "active"}
+	tenantAdmin := &model.User{ID: uuid.New(), Email: "tadmin@example.com", Status: "active"}
+	_ = f.userRepo.Create(context.Background(), platformAdmin)
+	_ = f.userRepo.Create(context.Background(), plainUser)
+	_ = f.userRepo.Create(context.Background(), tenantAdmin)
+
+	tenantID := uuid.New()
+	platformRoleID := uuid.New()
+	tenantAdminRoleID := uuid.New()
+
+	snapshot, err := authorization.NewPolicySnapshot(authorization.SnapshotData{
+		Version:   1,
+		CreatedAt: time.Now().UTC(),
+		Users: map[string]authorization.UserPolicy{
+			platformAdmin.ID.String(): {Active: true},
+			plainUser.ID.String():     {Active: true},
+			tenantAdmin.ID.String():   {Active: true},
+		},
+		Tenants: map[string]authorization.TenantPolicy{
+			tenantID.String(): {Active: true},
+		},
+		PlatformAssignments: map[string]string{
+			platformAdmin.ID.String(): platformRoleID.String(),
+		},
+		TenantAssignments: map[string]map[string]string{
+			tenantAdmin.ID.String(): {
+				tenantID.String(): tenantAdminRoleID.String(),
+			},
+		},
+		Roles: map[string]authorization.RolePolicy{
+			platformRoleID.String(): {
+				ID:          platformRoleID.String(),
+				Name:        "PLATFORM_ADMIN",
+				Scope:       authorization.RoleScopePlatform,
+				Permissions: []string{authorization.PermPlatformUserCreate},
+			},
+			tenantAdminRoleID.String(): {
+				ID:    tenantAdminRoleID.String(),
+				Name:  "TENANT_ADMIN_RW",
+				Scope: authorization.RoleScopeSystemTenant,
+				Permissions: []string{
+					authorization.PermTenantUserCreate,
+					authorization.PermTenantUserRead,
+				},
+			},
+		},
+		Permissions: map[string]authorization.PermissionDefinition{
+			authorization.PermPlatformUserCreate: {Name: authorization.PermPlatformUserCreate, Scope: authorization.ScopePlatform},
+			authorization.PermTenantUserCreate:   {Name: authorization.PermTenantUserCreate, Scope: authorization.ScopeTenant},
+			authorization.PermTenantUserRead:     {Name: authorization.PermTenantUserRead, Scope: authorization.ScopeTenant},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create policy snapshot: %v", err)
+	}
+
+	holder := authorization.NewSnapshotHolder()
+	if err := holder.Set(snapshot); err != nil {
+		t.Fatalf("install snapshot: %v", err)
+	}
+	engine := authorization.NewLocalEngine(holder)
+	authorizer, err := authorization.NewAuthorizer(engine)
+	if err != nil {
+		t.Fatalf("create authorizer: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/users", authorizer.Require(authorization.PermPlatformUserCreate)(f.userHandler.CreateUser))
+	appHandler := f.bearerMiddleware.Require(mux)
+
+	issueToken := func(userID uuid.UUID) string {
+		sessID := uuid.New()
+		f.sessionChecker.activeSessions[sessID] = true
+		f.sessionChecker.sessionUsers[sessID] = userID
+		tok, err := f.jwtManager.CreateAccessToken(auth.Claims{
+			UserID:    userID,
+			SessionID: sessID,
+		})
+		if err != nil {
+			t.Fatalf("create access token: %v", err)
+		}
+		return tok
+	}
+
+	t.Run("platform admin with platform.user.create can create global user", func(t *testing.T) {
+		body := `{"email":"created-global@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(platformAdmin.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 Created for platform admin, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("authenticated user without platform.user.create is denied", func(t *testing.T) {
+		body := `{"email":"blocked-plain@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(plainUser.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for authenticated user without permission, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("tenant-scoped admin cannot create global users", func(t *testing.T) {
+		body := `{"email":"blocked-tadmin@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(tenantAdmin.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for tenant admin on global user creation, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("unauthenticated caller is rejected", func(t *testing.T) {
+		body := `{"email":"blocked-anon@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized for unauthenticated caller, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+}

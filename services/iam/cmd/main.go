@@ -185,7 +185,7 @@ func run() error {
 	mux.HandleFunc("DELETE /v1/tenants/{tenantID}/users/{userID}", authorizer.Require(authorization.PermTenantUserRemove, authorization.RouteParam("tenantID"))(tenantUserHandler.RemoveMember))
 
 	// User routes
-	mux.HandleFunc("POST /v1/users", userHandler.CreateUser)
+	mux.HandleFunc("POST /v1/users", authorizer.Require(authorization.PermPlatformUserCreate)(userHandler.CreateUser))
 	mux.HandleFunc("GET /v1/users/{id}", authorizer.Require(authorization.PermPlatformUserRead, authorization.ResourceRouteParam("user", "id"))(userHandler.GetUser))
 	mux.HandleFunc("POST /v1/users/{id}/deactivate", authorizer.Require(authorization.PermPlatformUserDeactivate)(userHandler.DeactivateUser))
 	mux.HandleFunc("POST /v1/users/{id}/reactivate", authorizer.Require(authorization.PermPlatformUserReactivate)(userHandler.ReactivateUser))

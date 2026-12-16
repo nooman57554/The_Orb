@@ -62,6 +62,7 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 					PermPlatformTenantRead,
 					PermPlatformTenantCreate,
 					PermPlatformRoleAssign,
+					PermPlatformUserCreate,
 					PermPlatformUserRead,
 					PermPlatformRoleRead,
 				},
@@ -105,6 +106,7 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 			PermPlatformTenantRead:   {Name: PermPlatformTenantRead, Scope: ScopePlatform},
 			PermPlatformTenantCreate: {Name: PermPlatformTenantCreate, Scope: ScopePlatform},
 			PermPlatformRoleAssign:   {Name: PermPlatformRoleAssign, Scope: ScopePlatform},
+			PermPlatformUserCreate:   {Name: PermPlatformUserCreate, Scope: ScopePlatform},
 			PermPlatformUserRead:     {Name: PermPlatformUserRead, Scope: ScopePlatform},
 			PermPlatformRoleRead:     {Name: PermPlatformRoleRead, Scope: ScopePlatform},
 
@@ -168,6 +170,27 @@ func TestLocalEngine_PlatformPermissions(t *testing.T) {
 	})
 	if err != nil || d.Allowed || d.Reason != ReasonNoPlatformRole {
 		t.Errorf("expected denied (no platform role) for tenant user on platform permission, got: %+v, err: %v", d, err)
+	}
+
+	// 3. Dedicated global user creation permission: catalog scope & role isolation
+	if scope, ok := ScopeOf(PermPlatformUserCreate); !ok || scope != ScopePlatform {
+		t.Fatalf("expected PermPlatformUserCreate to be platform-scoped in CanonicalCatalog, got scope=%q ok=%v", scope, ok)
+	}
+
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:  adminPrincipal,
+		Permission: PermPlatformUserCreate,
+	})
+	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
+		t.Errorf("expected platform admin allowed on platform.user.create, got: %+v, err: %v", d, err)
+	}
+
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:  tenantUserPrincipal,
+		Permission: PermPlatformUserCreate,
+	})
+	if err != nil || d.Allowed || d.Reason != ReasonNoPlatformRole {
+		t.Errorf("expected tenant admin denied on platform.user.create, got: %+v, err: %v", d, err)
 	}
 }
 
