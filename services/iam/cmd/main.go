@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -23,69 +24,67 @@ import (
 	"github.com/nooman57554/The_Orb/services/iam/service"
 )
 
-func main() {
-	ctx := context.Background()
+func run() error {
+	ctx, cancel := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer cancel()
 
-	// load config
+	// 1. Load IAM configuration
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load IAM configuration: %v", err)
+		return fmt.Errorf("load IAM configuration: %w", err)
 	}
 
-	// 1. Initialize database connection pool
+	// 2. Initialize database connection pool
 	db, err := dbconnector.New(ctx, cfg.DatabaseConfig())
 	if err != nil {
-		log.Fatalf("create database connector: %v", err)
+		return fmt.Errorf("create database connector: %w", err)
 	}
 	defer db.Close()
 
-	// 2. Construct PostgreSQL snapshot source from database pool
-	snapshotSource := postgres.NewSnapshotLoader(db.Pool())
-
-	// 3. Construct shared authorization runtime
-	authzRuntime, err := authorization.NewRuntime(snapshotSource)
+	// 3. Initialize simplified shared authorization runtime
+	authzRuntime, err := postgres.NewRuntime(
+		db.Pool(),
+		authorization.DefaultRuntimeConfig(),
+	)
 	if err != nil {
-		log.Fatalf("initialize authorization runtime: %v", err)
+		return fmt.Errorf("initialize authorization runtime: %w", err)
 	}
 
-	// 4. Bootstrap and start runtime
-	if err := authzRuntime.Bootstrap(ctx); err != nil {
-		log.Printf("warning: policy snapshot bootstrap failed (fail-closed until snapshot loaded): %v", err)
-	}
 	if err := authzRuntime.Start(ctx); err != nil {
-		log.Fatalf("start authorization runtime: %v", err)
+		return fmt.Errorf("start authorization runtime: %w", err)
 	}
 	defer authzRuntime.Stop()
 
-	// 5. Obtain shared engine
-	authzEngine := authzRuntime.Engine()
+	authorizer := authzRuntime.Authorizer()
 
-	// initialize JWT manager and verifier
+	// 4. Initialize JWT manager and verifier
 	jwtManager, tokenVerifier, err := initAuth(cfg)
 	if err != nil {
-		log.Fatalf("initialize JWT auth: %v", err)
+		return fmt.Errorf("initialize JWT auth: %w", err)
 	}
 
-	// create repositories
+	// 5. Construct repositories
 	outboxRepo := repository.NewPostgresOutboxRepository(db)
 	userRepo := repository.NewPostgresUserRepository(db, outboxRepo)
 	sessionRepo := repository.NewPostgresSessionRepository(db)
-	authzRepo := repository.NewPostgresAuthorizationRepository(db)
 	tenantRepo := repository.NewPostgresTenantRepository(db, outboxRepo)
 	roleRepo := repository.NewPostgresRoleRepository(db, outboxRepo)
 	permRepo := repository.NewPostgresPermissionRepository(db)
 	roleAssignRepo := repository.NewPostgresRoleAssignmentRepository(db, outboxRepo)
 
-	// create core domain services
+	// 6. Construct core domain services
 	roleAssignService, err := service.NewRoleAssignmentService(
 		roleAssignRepo,
 		roleRepo,
 		userRepo,
 		tenantRepo,
-		authzRepo,
 	)
 	if err != nil {
-		log.Fatalf("initialize role assignment service: %v", err)
+		return fmt.Errorf("initialize role assignment service: %w", err)
 	}
 
 	roleService, err := service.NewRoleService(
@@ -94,12 +93,12 @@ func main() {
 		roleAssignService,
 	)
 	if err != nil {
-		log.Fatalf("initialize role service: %v", err)
+		return fmt.Errorf("initialize role service: %w", err)
 	}
 
 	tenantService, err := service.NewTenantService(tenantRepo)
 	if err != nil {
-		log.Fatalf("initialize tenant service: %v", err)
+		return fmt.Errorf("initialize tenant service: %w", err)
 	}
 
 	tenantUserService, err := service.NewTenantUserService(
@@ -107,10 +106,9 @@ func main() {
 		tenantRepo,
 		roleRepo,
 		roleAssignService,
-		authzRepo,
 	)
 	if err != nil {
-		log.Fatalf("initialize tenant user service: %v", err)
+		return fmt.Errorf("initialize tenant user service: %w", err)
 	}
 
 	userService := service.NewUserService(userRepo)
@@ -123,38 +121,30 @@ func main() {
 		cfg.RefreshReuseGracePeriod,
 	)
 	if err != nil {
-		log.Fatalf("initialize auth service: %v", err)
+		return fmt.Errorf("initialize auth service: %w", err)
 	}
 
-	// 6. Construct shared HTTP authorizer
-	authorizer, err := authorization.NewAuthorizer(authzEngine)
-	if err != nil {
-		log.Fatalf("initialize authorizer middleware: %v", err)
-	}
-
-	// create handlers
+	// 7. Construct HTTP handlers
 	authHandler := handler.NewAuthHandler(authService)
-	authzHandler := handler.NewAuthorizationHandler(authzEngine)
-	permHandler := handler.NewPermissionHandler(roleService, authzEngine)
+	permHandler := handler.NewPermissionHandler(roleService)
 	roleHandler := handler.NewRoleHandler(roleService, roleAssignService)
 	tenantHandler := handler.NewTenantHandler(tenantService)
 	tenantUserHandler := handler.NewTenantUserHandler(tenantUserService, roleAssignService)
 	userHandler := handler.NewUserHandler(userService)
 
-	// create bearer middleware with default-protected routing and explicit public exemptions
+	// 8. Construct bearer middleware with default-protected routing and explicit public exemptions
 	bearerMiddleware, err := httpauth.NewBearerMiddleware(
 		tokenVerifier,
 		sessionRepo,
 		"POST /v1/auth/login",
 		"POST /v1/auth/refresh",
 		"POST /v1/auth/logout",
-		"POST /v1/users",
 	)
 	if err != nil {
-		log.Fatalf("initialize bearer middleware: %v", err)
+		return fmt.Errorf("initialize bearer middleware: %w", err)
 	}
 
-	// Create router
+	// 9. Register HTTP routes
 	mux := http.NewServeMux()
 
 	// Auth routes (public)
@@ -162,13 +152,9 @@ func main() {
 	mux.HandleFunc("POST /v1/auth/refresh", authHandler.Refresh)
 	mux.HandleFunc("POST /v1/auth/logout", authHandler.Logout)
 
-	// Authorization Check route
-	mux.HandleFunc("POST /v1/authorization/check", authzHandler.Check)
-
 	// Permission Catalog routes
-	mux.HandleFunc("GET /v1/permissions", permHandler.ListPermissions)
+	mux.HandleFunc("GET /v1/permissions", authorizer.Require(authorization.PermTenantPermissionRead)(permHandler.ListPermissions))
 
-	// 7. Register routes using shared Require middleware
 	// Platform Role routes
 	mux.HandleFunc("GET /v1/platform-roles", authorizer.Require(authorization.PermPlatformRoleRead)(roleHandler.ListPlatformRoles))
 	mux.HandleFunc("PUT /v1/users/{id}/platform-role", authorizer.Require(authorization.PermPlatformRoleAssign)(roleHandler.AssignPlatformRole))
@@ -195,7 +181,7 @@ func main() {
 	mux.HandleFunc("POST /v1/tenants/{tenantID}/users", authorizer.Require(authorization.PermTenantUserCreate, authorization.RouteParam("tenantID"))(tenantUserHandler.ProvisionUser))
 	mux.HandleFunc("GET /v1/tenants/{tenantID}/users", authorizer.Require(authorization.PermTenantUserRead, authorization.RouteParam("tenantID"))(tenantUserHandler.ListUsers))
 	mux.HandleFunc("GET /v1/tenants/{tenantID}/users/{userID}", authorizer.Require(authorization.PermTenantUserRead, authorization.RouteParam("tenantID"))(tenantUserHandler.GetUser))
-	mux.HandleFunc("POST /v1/tenants/{tenantID}/members", authorizer.Require(authorization.PermPlatformRoleAssign)(tenantUserHandler.AddMember))
+	mux.HandleFunc("POST /v1/tenants/{tenantID}/members", authorizer.Require(authorization.PermTenantUserAssignRole, authorization.RouteParam("tenantID"))(tenantUserHandler.AddMember))
 	mux.HandleFunc("PATCH /v1/tenants/{tenantID}/users/{userID}/role", authorizer.Require(authorization.PermTenantUserAssignRole, authorization.RouteParam("tenantID"))(tenantUserHandler.ChangeRole))
 	mux.HandleFunc("DELETE /v1/tenants/{tenantID}/users/{userID}", authorizer.Require(authorization.PermTenantUserRemove, authorization.RouteParam("tenantID"))(tenantUserHandler.RemoveMember))
 
@@ -217,28 +203,33 @@ func main() {
 
 	serverErr := make(chan error, 1)
 	go func() {
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			serverErr <- err
 		}
 	}()
 
-	quit := make(chan os.Signal, 1)
-	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-
 	select {
 	case err := <-serverErr:
-		log.Printf("IAM HTTP server error: %v", err)
-	case sig := <-quit:
-		log.Printf("Received signal %v, shutting down IAM server...", sig)
+		return fmt.Errorf("IAM HTTP server error: %w", err)
+	case <-ctx.Done():
+		log.Println("Received termination signal, shutting down IAM server...")
 	}
 
-	log.Println("Shutting down IAM server...")
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Server shutdown warning: %v", err)
+		log.Printf("Server graceful shutdown warning: %v", err)
 	}
 	log.Println("IAM server exited cleanly")
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		log.Printf("IAM service stopped with error: %v", err)
+		os.Exit(1)
+	}
 }
 
 func initAuth(cfg config.Config) (*auth.JWTManager, *jwtverify.Verifier, error) {

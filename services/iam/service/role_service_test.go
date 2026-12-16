@@ -7,7 +7,6 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/nooman57554/The_Orb/orb_libs/authorization"
-	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 	"github.com/nooman57554/The_Orb/services/iam/service"
@@ -126,7 +125,7 @@ func TestRoleService_PlatformAdmin_CannotChangeOwnRole(t *testing.T) {
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	if err != nil {
 		t.Fatalf("failed to create role assignment service: %v", err)
 	}
@@ -139,12 +138,6 @@ func TestRoleService_PlatformAdmin_CannotChangeOwnRole(t *testing.T) {
 	adminID := uuid.New()
 	authzRepo.grantPlatform(adminID, authorization.PermPlatformRoleAssign)
 
-	adminPrincipal := &identity.Principal{
-		UserID:    adminID,
-		SessionID: uuid.New(),
-		TokenID:   uuid.New(),
-	}
-
 	roleID := uuid.New()
 	roleRepo.roles[roleID] = &model.Role{
 		ID:    roleID,
@@ -153,13 +146,13 @@ func TestRoleService_PlatformAdmin_CannotChangeOwnRole(t *testing.T) {
 	}
 
 	// Attempting to modify own platform role must return ErrCannotModifyOwnPlatformRole
-	err = svc.AssignPlatformRole(context.Background(), adminPrincipal, adminID, roleID)
+	err = svc.AssignPlatformRole(context.Background(), adminID, adminID, roleID)
 	if !errors.Is(err, service.ErrCannotModifyOwnPlatformRole) {
 		t.Fatalf("expected ErrCannotModifyOwnPlatformRole, got %v", err)
 	}
 
 	// Attempting to remove own platform role must return ErrCannotModifyOwnPlatformRole
-	err = svc.RemovePlatformRole(context.Background(), adminPrincipal, adminID)
+	err = svc.RemovePlatformRole(context.Background(), adminID, adminID)
 	if !errors.Is(err, service.ErrCannotModifyOwnPlatformRole) {
 		t.Fatalf("expected ErrCannotModifyOwnPlatformRole on remove, got %v", err)
 	}
@@ -174,7 +167,7 @@ func TestRoleService_PlatformAdmin_CanChangeOtherPlatformAdminRole(t *testing.T)
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	if err != nil {
 		t.Fatalf("failed to create role assignment service: %v", err)
 	}
@@ -189,12 +182,6 @@ func TestRoleService_PlatformAdmin_CanChangeOtherPlatformAdminRole(t *testing.T)
 	authzRepo.grantPlatform(adminA, authorization.PermPlatformRoleAssign)
 	userRepo.users[adminB] = &model.User{ID: adminB, Status: "active"}
 
-	principalA := &identity.Principal{
-		UserID:    adminA,
-		SessionID: uuid.New(),
-		TokenID:   uuid.New(),
-	}
-
 	platformRoleID := uuid.New()
 	roleRepo.roles[platformRoleID] = &model.Role{
 		ID:    platformRoleID,
@@ -203,7 +190,7 @@ func TestRoleService_PlatformAdmin_CanChangeOtherPlatformAdminRole(t *testing.T)
 	}
 
 	// Admin A successfully assigns platform role to Admin B
-	err = svc.AssignPlatformRole(context.Background(), principalA, adminB, platformRoleID)
+	err = svc.AssignPlatformRole(context.Background(), adminA, adminB, platformRoleID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -218,7 +205,7 @@ func TestRoleService_PlatformAdmin_LastPlatformAdminProtection(t *testing.T) {
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	if err != nil {
 		t.Fatalf("failed to create role assignment service: %v", err)
 	}
@@ -249,20 +236,14 @@ func TestRoleService_PlatformAdmin_LastPlatformAdminProtection(t *testing.T) {
 		Scope: model.RoleScopePlatform,
 	}
 
-	principalA := &identity.Principal{
-		UserID:    adminA,
-		SessionID: uuid.New(),
-		TokenID:   uuid.New(),
-	}
-
 	// Demoting the last platform admin must fail with ErrCannotRemoveLastPlatformAdmin
-	err = svc.AssignPlatformRole(context.Background(), principalA, adminB, auditorRoleID)
+	err = svc.AssignPlatformRole(context.Background(), adminA, adminB, auditorRoleID)
 	if !errors.Is(err, service.ErrCannotRemoveLastPlatformAdmin) {
 		t.Fatalf("expected ErrCannotRemoveLastPlatformAdmin on demote, got %v", err)
 	}
 
 	// Removing the last platform admin must fail with ErrCannotRemoveLastPlatformAdmin
-	err = svc.RemovePlatformRole(context.Background(), principalA, adminB)
+	err = svc.RemovePlatformRole(context.Background(), adminA, adminB)
 	if !errors.Is(err, service.ErrCannotRemoveLastPlatformAdmin) {
 		t.Fatalf("expected ErrCannotRemoveLastPlatformAdmin on remove, got %v", err)
 	}

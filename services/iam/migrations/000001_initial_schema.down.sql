@@ -1,5 +1,5 @@
 DROP TABLE IF EXISTS authz_outbox;
-DROP SEQUENCE IF EXISTS authz_version_seq;
+DROP TABLE IF EXISTS authz_policy_version;
 DROP TABLE IF EXISTS tenant_resources;
 DROP TABLE IF EXISTS api_credentials;
 DROP TABLE IF EXISTS service_accounts;

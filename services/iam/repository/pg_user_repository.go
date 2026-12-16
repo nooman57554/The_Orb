@@ -129,6 +129,12 @@ func (r *PostgresUserRepository) Create(
 		user.ID = id
 	}
 
+	tx, err := r.db.Pool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create user tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
 	const query = `
 		INSERT INTO users (
 			id,
@@ -139,7 +145,7 @@ func (r *PostgresUserRepository) Create(
 		VALUES ($1, $2, $3, $4)
 		RETURNING created_at, updated_at
 	`
-	err := r.db.Pool().QueryRow(ctx, query, user.ID, user.Email, user.PasswordHash, user.Status).Scan(
+	err = tx.QueryRow(ctx, query, user.ID, user.Email, user.PasswordHash, user.Status).Scan(
 		&user.CreatedAt,
 		&user.UpdatedAt,
 	)
@@ -152,7 +158,18 @@ func (r *PostgresUserRepository) Create(
 		return fmt.Errorf("create user: %w", err)
 	}
 
-	return nil
+	if r.outboxRepo != nil {
+		payload := map[string]string{
+			"user_id": user.ID.String(),
+			"email":   user.Email,
+			"status":  user.Status,
+		}
+		if _, err := r.outboxRepo.WriteEvent(ctx, tx, "user.created", "user", user.ID.String(), payload); err != nil {
+			return fmt.Errorf("write outbox event: %w", err)
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresUserRepository) Update(

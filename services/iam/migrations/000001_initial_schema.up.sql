@@ -469,7 +469,14 @@ FOR EACH ROW EXECUTE FUNCTION trigger_set_timestamp();
 -- AUTHORIZATION POLICY VERSIONING & TRANSACTIONAL OUTBOX
 -- ============================================================
 
-CREATE SEQUENCE IF NOT EXISTS authz_version_seq START WITH 1;
+CREATE TABLE authz_policy_version (
+    id INT PRIMARY KEY DEFAULT 1,
+    version BIGINT NOT NULL DEFAULT 1,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT authz_policy_version_singleton CHECK (id = 1)
+);
+
+INSERT INTO authz_policy_version (id, version) VALUES (1, 1) ON CONFLICT DO NOTHING;
 
 CREATE TABLE authz_outbox (
     id UUID PRIMARY KEY,

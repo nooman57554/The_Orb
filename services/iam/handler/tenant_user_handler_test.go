@@ -91,8 +91,8 @@ func TestTenantUserHandler_ProvisionUser_Success(t *testing.T) {
 		Scope: model.RoleScopeSystemTenant,
 	}
 
-	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
-	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc, authzRepo)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
+	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
 
 	callerID := uuid.New()
 	authzRepo.grantPlatform(callerID, authorization.PermPlatformRoleAssign)
@@ -158,8 +158,8 @@ func TestTenantUserHandler_DemoteLastAdmin_Conflict(t *testing.T) {
 	roleAssignRepo.activeTenantAdmins = map[uuid.UUID]int{tenantID: 1}
 	authzRepo.tenantRoles[adminUserID] = map[uuid.UUID]*model.Role{tenantID: adminRole}
 
-	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
-	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc, authzRepo)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
+	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
 
 	authzRepo.grantTenant(adminUserID, tenantID, authorization.PermTenantUserAssignRole)
 

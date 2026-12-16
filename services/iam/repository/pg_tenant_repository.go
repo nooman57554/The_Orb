@@ -80,13 +80,19 @@ func (r *PostgresTenantRepository) Create(ctx context.Context, tenant *model.Ten
 		tenant.Status = "active"
 	}
 
+	tx, err := r.db.Pool().Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create tenant tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
 	const query = `
 		INSERT INTO tenants (id, name, slug, status)
 		VALUES ($1, $2, $3, $4)
 		RETURNING created_at, updated_at
 	`
 
-	err := r.db.Pool().QueryRow(ctx, query, tenant.ID, tenant.Name, tenant.Slug, tenant.Status).Scan(
+	err = tx.QueryRow(ctx, query, tenant.ID, tenant.Name, tenant.Slug, tenant.Status).Scan(
 		&tenant.CreatedAt,
 		&tenant.UpdatedAt,
 	)
@@ -98,7 +104,19 @@ func (r *PostgresTenantRepository) Create(ctx context.Context, tenant *model.Ten
 		return fmt.Errorf("create tenant: %w", err)
 	}
 
-	return nil
+	if r.outboxRepo != nil {
+		payload := map[string]string{
+			"tenant_id": tenant.ID.String(),
+			"name":      tenant.Name,
+			"slug":      tenant.Slug,
+			"status":    tenant.Status,
+		}
+		if _, err := r.outboxRepo.WriteEvent(ctx, tx, "tenant.created", "tenant", tenant.ID.String(), payload); err != nil {
+			return fmt.Errorf("write outbox event: %w", err)
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresTenantRepository) GetBySlug(ctx context.Context, slug string) (*model.Tenant, error) {

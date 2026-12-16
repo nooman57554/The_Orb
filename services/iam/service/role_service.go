@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 )
@@ -20,7 +19,6 @@ var (
 	ErrCannotModifyOwnPlatformRole   = errors.New("cannot change or remove your own platform role")
 	ErrCannotRemoveLastPlatformAdmin = errors.New("cannot remove or demote the last active platform administrator")
 	ErrInvalidPlatformRole           = errors.New("role is not a valid platform role")
-	ErrCannotDelegateRole            = errors.New("insufficient authority to delegate one or more permissions in the role")
 	ErrRoleHasAssignments            = repository.ErrRoleHasAssignments
 )
 
@@ -205,23 +203,23 @@ func (s *RoleService) ListPermissions(ctx context.Context) ([]model.Permission, 
 // Assignment delegation methods forwarding to RoleAssignmentService if injected
 func (s *RoleService) AssignPlatformRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	targetUserID uuid.UUID,
 	roleID uuid.UUID,
 ) error {
 	if s.roleAssignService != nil {
-		return s.roleAssignService.AssignPlatformRole(ctx, actor, targetUserID, roleID)
+		return s.roleAssignService.AssignPlatformRole(ctx, actorID, targetUserID, roleID)
 	}
 	return errors.New("role assignment service not configured")
 }
 
 func (s *RoleService) RemovePlatformRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	targetUserID uuid.UUID,
 ) error {
 	if s.roleAssignService != nil {
-		return s.roleAssignService.RemovePlatformRole(ctx, actor, targetUserID)
+		return s.roleAssignService.RemovePlatformRole(ctx, actorID, targetUserID)
 	}
 	return errors.New("role assignment service not configured")
 }

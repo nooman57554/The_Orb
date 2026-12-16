@@ -6,8 +6,6 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/nooman57554/The_Orb/orb_libs/authorization"
-	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 )
@@ -38,7 +36,6 @@ type RoleAssignmentService struct {
 	roleRepo       repository.RoleRepository
 	userRepo       repository.UserRepository
 	tenantRepo     repository.TenantRepository
-	authzRepo      repository.AuthorizationRepository
 }
 
 func NewRoleAssignmentService(
@@ -46,9 +43,8 @@ func NewRoleAssignmentService(
 	roleRepo repository.RoleRepository,
 	userRepo repository.UserRepository,
 	tenantRepo repository.TenantRepository,
-	authzRepo repository.AuthorizationRepository,
 ) (*RoleAssignmentService, error) {
-	if roleAssignRepo == nil || roleRepo == nil || userRepo == nil || tenantRepo == nil || authzRepo == nil {
+	if roleAssignRepo == nil || roleRepo == nil || userRepo == nil || tenantRepo == nil {
 		return nil, fmt.Errorf("role assignment service dependencies are required")
 	}
 
@@ -57,60 +53,43 @@ func NewRoleAssignmentService(
 		roleRepo:       roleRepo,
 		userRepo:       userRepo,
 		tenantRepo:     tenantRepo,
-		authzRepo:      authzRepo,
 	}, nil
 }
 
 // AssignRole assigns or replaces a role assignment in either platform or tenant scope.
 func (s *RoleAssignmentService) AssignRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	req AssignRoleRequest,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if req.UserID == uuid.Nil || req.RoleID == uuid.Nil {
 		return fmt.Errorf("user ID and role ID are required")
 	}
 
 	switch req.Scope {
 	case AssignmentScopePlatform:
-		return s.AssignPlatformRole(ctx, actor, req.UserID, req.RoleID)
+		return s.AssignPlatformRole(ctx, actorID, req.UserID, req.RoleID)
 	case AssignmentScopeTenant:
-		return s.AssignTenantRole(ctx, actor, req.TenantID, req.UserID, req.RoleID)
+		return s.AssignTenantRole(ctx, req.TenantID, req.UserID, req.RoleID)
 	default:
 		return fmt.Errorf("invalid assignment scope: %q", req.Scope)
 	}
 }
 
 // AssignPlatformRole assigns or replaces another user's platform role.
-// Only an authorized platform admin may assign platform roles.
-// Self-demotion is prevented: a platform admin cannot modify their own platform role.
+// Self-demotion is prevented: an actor cannot modify their own platform role.
 func (s *RoleAssignmentService) AssignPlatformRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	targetUserID, roleID uuid.UUID,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if targetUserID == uuid.Nil || roleID == uuid.Nil {
 		return fmt.Errorf("target user ID and role ID are required")
 	}
 
 	// Invariant: Platform admin cannot modify their own platform role
-	if actor.UserID == targetUserID {
+	if actorID != uuid.Nil && actorID == targetUserID {
 		return ErrCannotModifyOwnPlatformRole
-	}
-
-	// Authorize actor: must hold platform.role.assign
-	isPlatformAdmin, err := s.isPlatformAdmin(ctx, actor.UserID)
-	if err != nil {
-		return fmt.Errorf("check platform admin authority: %w", err)
-	}
-	if !isPlatformAdmin {
-		return ErrForbidden
 	}
 
 	// Validate target role exists and has platform scope
@@ -163,31 +142,19 @@ func (s *RoleAssignmentService) AssignPlatformRole(
 }
 
 // RemovePlatformRole removes another user's platform role.
-// Self-demotion is prevented: a platform admin cannot remove their own platform role.
+// Self-demotion is prevented: an actor cannot remove their own platform role.
 func (s *RoleAssignmentService) RemovePlatformRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	targetUserID uuid.UUID,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if targetUserID == uuid.Nil {
 		return fmt.Errorf("target user ID is required")
 	}
 
 	// Invariant: Platform admin cannot remove their own platform role
-	if actor.UserID == targetUserID {
+	if actorID != uuid.Nil && actorID == targetUserID {
 		return ErrCannotModifyOwnPlatformRole
-	}
-
-	// Authorize actor: must hold platform.role.assign
-	isPlatformAdmin, err := s.isPlatformAdmin(ctx, actor.UserID)
-	if err != nil {
-		return fmt.Errorf("check platform admin authority: %w", err)
-	}
-	if !isPlatformAdmin {
-		return ErrForbidden
 	}
 
 	currentRole, err := s.roleAssignRepo.GetPlatformRole(ctx, targetUserID)
@@ -220,16 +187,14 @@ func (s *RoleAssignmentService) RemovePlatformRole(
 
 // AssignTenantRole assigns or replaces a user's role in a tenant.
 // Authoritative rules:
-// - A platform admin can assign themselves or any other user (including another platform admin) to any existing tenant.
-// - A tenant admin can only assign roles in their own tenant, subject to delegation rules.
+// - A platform administrator can assign eligible tenant roles in any tenant.
+// - A tenant administrator can assign any eligible tenant role within their own tenant.
+// - No permission-subset delegation restriction is imposed.
+// - Genuine domain integrity invariants are enforced (tenant active, user active, role validity, last admin).
 func (s *RoleAssignmentService) AssignTenantRole(
 	ctx context.Context,
-	actor *identity.Principal,
 	tenantID, targetUserID, roleID uuid.UUID,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if tenantID == uuid.Nil || targetUserID == uuid.Nil || roleID == uuid.Nil {
 		return fmt.Errorf("tenant ID, target user ID, and role ID are required")
 	}
@@ -278,29 +243,7 @@ func (s *RoleAssignmentService) AssignTenantRole(
 		}
 	}
 
-	// 4. Authorize Actor
-	isPlatformAdmin, err := s.isPlatformAdmin(ctx, actor.UserID)
-	if err != nil {
-		return fmt.Errorf("check platform admin status: %w", err)
-	}
-
-	if !isPlatformAdmin {
-		// Tenant admins: must have tenant.user.assign_role in this tenant
-		hasPerm, err := s.authzRepo.HasTenantPermission(ctx, actor.UserID, tenantID, authorization.PermTenantUserAssignRole)
-		if err != nil {
-			return fmt.Errorf("check tenant permission: %w", err)
-		}
-		if !hasPerm {
-			return ErrForbidden
-		}
-
-		// Enforce delegation rule: target role permissions must be a subset of actor's permissions
-		if err := s.checkDelegationAuthority(ctx, actor, tenantID, targetRole); err != nil {
-			return err
-		}
-	}
-
-	// 5. Check last active tenant admin protection (precheck, repository enforces transactionally)
+	// 4. Check last active tenant admin protection (precheck, repository enforces transactionally)
 	currentRole, err := s.roleAssignRepo.GetTenantRole(ctx, targetUserID, tenantID)
 	if err == nil && currentRole != nil {
 		if currentRole.Name == "TENANT_ADMIN_RW" && targetRole.Name != "TENANT_ADMIN_RW" {
@@ -327,30 +270,10 @@ func (s *RoleAssignmentService) AssignTenantRole(
 // RemoveTenantRole removes a user's membership from a tenant.
 func (s *RoleAssignmentService) RemoveTenantRole(
 	ctx context.Context,
-	actor *identity.Principal,
 	tenantID, targetUserID uuid.UUID,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if tenantID == uuid.Nil || targetUserID == uuid.Nil {
 		return fmt.Errorf("tenant ID and user ID are required")
-	}
-
-	// Authorize actor: platform admins or tenant admins with tenant.user.remove
-	isPlatformAdmin, err := s.isPlatformAdmin(ctx, actor.UserID)
-	if err != nil {
-		return fmt.Errorf("check platform admin status: %w", err)
-	}
-
-	if !isPlatformAdmin {
-		hasPerm, err := s.authzRepo.HasTenantPermission(ctx, actor.UserID, tenantID, authorization.PermTenantUserRemove)
-		if err != nil {
-			return fmt.Errorf("check tenant permission: %w", err)
-		}
-		if !hasPerm {
-			return ErrForbidden
-		}
 	}
 
 	currentRole, err := s.roleAssignRepo.GetTenantRole(ctx, targetUserID, tenantID)
@@ -387,21 +310,18 @@ func (s *RoleAssignmentService) RemoveTenantRole(
 // RemoveRole removes a role assignment in either platform or tenant scope.
 func (s *RoleAssignmentService) RemoveRole(
 	ctx context.Context,
-	actor *identity.Principal,
+	actorID uuid.UUID,
 	req RemoveRoleRequest,
 ) error {
-	if actor == nil || !actor.IsValid() {
-		return ErrUnauthorized
-	}
 	if req.UserID == uuid.Nil {
 		return fmt.Errorf("user ID is required")
 	}
 
 	switch req.Scope {
 	case AssignmentScopePlatform:
-		return s.RemovePlatformRole(ctx, actor, req.UserID)
+		return s.RemovePlatformRole(ctx, actorID, req.UserID)
 	case AssignmentScopeTenant:
-		return s.RemoveTenantRole(ctx, actor, req.TenantID, req.UserID)
+		return s.RemoveTenantRole(ctx, req.TenantID, req.UserID)
 	default:
 		return fmt.Errorf("invalid assignment scope: %q", req.Scope)
 	}
@@ -417,7 +337,7 @@ func (s *RoleAssignmentService) GetPlatformRole(ctx context.Context, userID uuid
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrRoleNotFound
 		}
-		return nil, fmt.Errorf("get platform role: %w", err)
+		return fmt.Errorf("get platform role: %w", err)
 	}
 	return role, nil
 }
@@ -432,7 +352,7 @@ func (s *RoleAssignmentService) GetTenantRole(ctx context.Context, userID, tenan
 		if errors.Is(err, repository.ErrNotFound) {
 			return nil, ErrMemberNotFound
 		}
-		return nil, fmt.Errorf("get tenant role: %w", err)
+		return fmt.Errorf("get tenant role: %w", err)
 	}
 	return role, nil
 }
@@ -443,46 +363,4 @@ func (s *RoleAssignmentService) ListUsersByRole(ctx context.Context, tenantID, r
 		return nil, fmt.Errorf("tenant ID and role ID are required")
 	}
 	return s.roleAssignRepo.ListUsersByTenantRole(ctx, tenantID, roleID)
-}
-
-func (s *RoleAssignmentService) isPlatformAdmin(ctx context.Context, userID uuid.UUID) (bool, error) {
-	return s.authzRepo.HasPlatformPermission(ctx, userID, authorization.PermPlatformRoleAssign)
-}
-
-func (s *RoleAssignmentService) checkDelegationAuthority(
-	ctx context.Context,
-	actor *identity.Principal,
-	tenantID uuid.UUID,
-	targetRole *model.Role,
-) error {
-	actorRole, err := s.roleAssignRepo.GetTenantRole(ctx, actor.UserID, tenantID)
-	if err != nil {
-		if errors.Is(err, repository.ErrNotFound) {
-			return ErrForbidden
-		}
-		return fmt.Errorf("get actor tenant role: %w", err)
-	}
-
-	actorPerms, err := s.roleRepo.GetRolePermissions(ctx, actorRole.ID)
-	if err != nil {
-		return fmt.Errorf("get actor role permissions: %w", err)
-	}
-
-	targetPerms, err := s.roleRepo.GetRolePermissions(ctx, targetRole.ID)
-	if err != nil {
-		return fmt.Errorf("get target role permissions: %w", err)
-	}
-
-	actorPermMap := make(map[string]struct{}, len(actorPerms))
-	for _, p := range actorPerms {
-		actorPermMap[p.Name] = struct{}{}
-	}
-
-	for _, p := range targetPerms {
-		if _, ok := actorPermMap[p.Name]; !ok {
-			return fmt.Errorf("%w: cannot delegate permission %q", ErrCannotDelegateRole, p.Name)
-		}
-	}
-
-	return nil
 }

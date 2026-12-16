@@ -12,6 +12,7 @@ var (
 	ErrNilSnapshotSource     = errors.New("snapshot source is required")
 	ErrRuntimeAlreadyStarted = errors.New("runtime already started")
 	ErrRuntimeStopped        = errors.New("cannot start stopped runtime")
+	ErrInvalidRuntimeConfig  = errors.New("invalid runtime configuration")
 )
 
 // RuntimeConfig configures the authorization Runtime.
@@ -33,14 +34,29 @@ func DefaultRuntimeConfig() RuntimeConfig {
 	}
 }
 
+// Validate checks that all runtime configuration parameters are positive and non-zero.
+func (c RuntimeConfig) Validate() error {
+	if c.PollInterval <= 0 {
+		return fmt.Errorf("%w: PollInterval must be greater than zero, got %v", ErrInvalidRuntimeConfig, c.PollInterval)
+	}
+	if c.RetryBackoff <= 0 {
+		return fmt.Errorf("%w: RetryBackoff must be greater than zero, got %v", ErrInvalidRuntimeConfig, c.RetryBackoff)
+	}
+	if c.MaxPolicyAge <= 0 {
+		return fmt.Errorf("%w: MaxPolicyAge must be greater than zero, got %v", ErrInvalidRuntimeConfig, c.MaxPolicyAge)
+	}
+	return nil
+}
+
 // Runtime is the single, reusable authorization coordinator for services.
-// It coordinates the SnapshotHolder, local Engine, initial bootstrap, periodic background synchronization,
-// freshness tracking, and graceful shutdown.
+// It coordinates the SnapshotHolder, local Engine, Authorizer middleware, initial synchronization,
+// periodic background synchronization, freshness tracking, and graceful shutdown.
 type Runtime struct {
-	source SnapshotSource
-	holder *SnapshotHolder
-	engine *LocalEngine
-	cfg    RuntimeConfig
+	source     SnapshotSource
+	holder     *SnapshotHolder
+	engine     *LocalEngine
+	authorizer *Authorizer
+	cfg        RuntimeConfig
 
 	mu      sync.Mutex
 	started bool
@@ -69,16 +85,26 @@ func NewRuntime(source SnapshotSource, cfg ...RuntimeConfig) (*Runtime, error) {
 		}
 	}
 
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+
 	holder := NewSnapshotHolder()
 	engine := NewLocalEngine(holder, EngineConfig{
 		MaxPolicyAge: config.MaxPolicyAge,
 	})
 
+	authorizer, err := NewAuthorizer(engine)
+	if err != nil {
+		return nil, fmt.Errorf("create authorizer: %w", err)
+	}
+
 	return &Runtime{
-		source: source,
-		holder: holder,
-		engine: engine,
-		cfg:    config,
+		source:     source,
+		holder:     holder,
+		engine:     engine,
+		authorizer: authorizer,
+		cfg:        config,
 	}, nil
 }
 
@@ -88,7 +114,7 @@ func (r *Runtime) Bootstrap(ctx context.Context) error {
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
 
-	now := time.Now()
+	now := time.Now().UTC()
 	snapshot, err := r.source.LoadSnapshot(ctx)
 	if err != nil {
 		r.holder.RecordRefreshFailure(err, now)
@@ -104,8 +130,11 @@ func (r *Runtime) Bootstrap(ctx context.Context) error {
 	return nil
 }
 
-// Start begins the background policy synchronization loop.
-// It implements a one-shot lifecycle: once stopped, the runtime cannot be restarted.
+// Start begins background synchronization and performs an immediate synchronization attempt.
+// If the initial snapshot cannot be loaded due to a transient source failure, Start succeeds,
+// keeping the runtime active in a fail-closed (not ready) state while retrying with bounded backoff.
+// Concurrent Start calls return ErrRuntimeAlreadyStarted.
+// Stopped runtimes cannot be restarted (one-shot lifecycle).
 func (r *Runtime) Start(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -116,6 +145,9 @@ func (r *Runtime) Start(ctx context.Context) error {
 	if r.started {
 		return ErrRuntimeAlreadyStarted
 	}
+	if err := r.cfg.Validate(); err != nil {
+		return err
+	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
@@ -123,11 +155,17 @@ func (r *Runtime) Start(ctx context.Context) error {
 	done := make(chan struct{})
 	r.done = done
 
+	// Perform immediate initial synchronization before launching periodic loop.
+	// If it fails, fail closed (do not allow authorization until a valid snapshot is installed)
+	// and let the worker retry in the background with backoff.
+	_ = r.SyncOnce(workerCtx)
+
 	go r.worker(workerCtx, done)
 	return nil
 }
 
-// Stop gracefully shuts down the background syncer and waits for completion.
+// Stop gracefully shuts down the background syncer and waits for the worker goroutine to exit.
+// Stop is safe and idempotent. The database pool itself is owned by the application and not closed here.
 func (r *Runtime) Stop() {
 	r.mu.Lock()
 	if !r.started || r.stopped {
@@ -152,7 +190,7 @@ func (r *Runtime) SyncOnce(ctx context.Context) error {
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
 
-	now := time.Now()
+	now := time.Now().UTC()
 	latestVer, err := r.source.GetLatestVersion(ctx)
 	if err != nil {
 		r.holder.RecordRefreshFailure(err, now)
@@ -190,6 +228,11 @@ func (r *Runtime) Engine() Engine {
 	return r.engine
 }
 
+// Authorizer returns the shared HTTP authorizer middleware.
+func (r *Runtime) Authorizer() *Authorizer {
+	return r.authorizer
+}
+
 // Holder returns the underlying SnapshotHolder.
 func (r *Runtime) Holder() *SnapshotHolder {
 	return r.holder
@@ -200,13 +243,25 @@ func (r *Runtime) Status() SnapshotStatus {
 	return r.holder.Status(r.cfg.MaxPolicyAge)
 }
 
-// IsReady returns true if a usable, fresh snapshot is loaded.
+// IsReady returns true if a usable, fresh snapshot is currently loaded.
 func (r *Runtime) IsReady() bool {
 	return r.engine.IsReady()
 }
 
 func (r *Runtime) worker(ctx context.Context, done chan struct{}) {
 	defer close(done)
+
+	// If initial snapshot was not loaded during Start (runtime not ready), retry immediately with backoff
+	for !r.holder.IsReady() {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(r.cfg.RetryBackoff):
+			if err := r.SyncOnce(ctx); err == nil && r.holder.IsReady() {
+				break
+			}
+		}
+	}
 
 	ticker := time.NewTicker(r.cfg.PollInterval)
 	defer ticker.Stop()

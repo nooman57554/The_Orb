@@ -315,7 +315,7 @@ func (h *RoleHandler) AssignPlatformRole(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	err = h.roleAssignService.AssignPlatformRole(r.Context(), principal, targetUserID, roleID)
+	err = h.roleAssignService.AssignPlatformRole(r.Context(), principal.UserID, targetUserID, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrCannotModifyOwnPlatformRole):
@@ -354,7 +354,7 @@ func (h *RoleHandler) RemovePlatformRole(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	err = h.roleAssignService.RemovePlatformRole(r.Context(), principal, targetUserID)
+	err = h.roleAssignService.RemovePlatformRole(r.Context(), principal.UserID, targetUserID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrCannotModifyOwnPlatformRole):

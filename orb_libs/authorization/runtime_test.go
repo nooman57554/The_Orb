@@ -56,6 +56,12 @@ func (m *mockSnapshotSource) setFailVersion(fail bool) {
 	m.failVersion = fail
 }
 
+func (m *mockSnapshotSource) setFailSnapshot(fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failSnapshot = fail
+}
+
 func TestRuntime_BootstrapAndValidation(t *testing.T) {
 	ctx := context.Background()
 
@@ -100,6 +106,99 @@ func TestRuntime_BootstrapAndValidation(t *testing.T) {
 	}
 }
 
+func TestRuntime_StartPerformsInitialSync(t *testing.T) {
+	ctx := context.Background()
+	source := &mockSnapshotSource{version: 1}
+
+	rt, err := NewRuntime(source)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+
+	// Start without calling Bootstrap must immediately sync and become ready
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("start runtime: %v", err)
+	}
+	defer rt.Stop()
+
+	if !rt.IsReady() {
+		t.Fatalf("expected runtime ready immediately after Start")
+	}
+	if rt.Holder().Version() != 1 {
+		t.Fatalf("expected version 1, got %d", rt.Holder().Version())
+	}
+	if rt.Authorizer() == nil {
+		t.Fatalf("expected non-nil authorizer on runtime")
+	}
+}
+
+func TestRuntime_StartTransientFailure_FailClosedAndRecover(t *testing.T) {
+	ctx := context.Background()
+	// Initially failing snapshot source
+	source := &mockSnapshotSource{
+		version:      1,
+		failSnapshot: true,
+	}
+
+	rt, err := NewRuntime(source, RuntimeConfig{
+		PollInterval: 50 * time.Millisecond,
+		RetryBackoff: 10 * time.Millisecond,
+		MaxPolicyAge: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+
+	// Start should succeed even if initial snapshot fails transiently
+	if err := rt.Start(ctx); err != nil {
+		t.Fatalf("start runtime with transient failure should succeed, got: %v", err)
+	}
+	defer rt.Stop()
+
+	// Must fail closed (not ready) initially
+	if rt.IsReady() {
+		t.Fatalf("expected runtime NOT ready during initial failure")
+	}
+
+	// Authorization requests must be denied while policy is unavailable
+	adminPrincipal := &identity.Principal{
+		UserID:    uuid.MustParse("01a00000-0000-7000-8000-000000000010"),
+		SessionID: uuid.New(),
+		TokenID:   uuid.New(),
+	}
+	d, err := rt.Engine().Authorize(ctx, AuthorizationRequest{
+		Principal:  adminPrincipal,
+		Permission: PermPlatformTenantList,
+	})
+	if err == nil || d.Allowed || d.Reason != ReasonPolicyUnavailable {
+		t.Fatalf("expected fail-closed with ReasonPolicyUnavailable, got: %+v, err: %v", d, err)
+	}
+
+	// Database recovers: background retry should install snapshot and become ready
+	source.setFailSnapshot(false)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if rt.IsReady() && rt.Holder().Version() == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	if !rt.IsReady() {
+		t.Fatalf("runtime failed to recover in background after source restored")
+	}
+
+	// Now authorization must succeed
+	d, err = rt.Engine().Authorize(ctx, AuthorizationRequest{
+		Principal:  adminPrincipal,
+		Permission: PermPlatformTenantList,
+	})
+	if err != nil || !d.Allowed {
+		t.Fatalf("expected allowed after recovery, got: %+v, err: %v", d, err)
+	}
+}
+
 func TestRuntime_MultiInstanceDistribution(t *testing.T) {
 	ctx := context.Background()
 
@@ -110,6 +209,7 @@ func TestRuntime_MultiInstanceDistribution(t *testing.T) {
 	rt1, err := NewRuntime(source, RuntimeConfig{
 		PollInterval: 50 * time.Millisecond,
 		RetryBackoff: 10 * time.Millisecond,
+		MaxPolicyAge: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("create rt1: %v", err)
@@ -119,20 +219,13 @@ func TestRuntime_MultiInstanceDistribution(t *testing.T) {
 	rt2, err := NewRuntime(source, RuntimeConfig{
 		PollInterval: 50 * time.Millisecond,
 		RetryBackoff: 10 * time.Millisecond,
+		MaxPolicyAge: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("create rt2: %v", err)
 	}
 
-	// Initial bootstrap
-	if err := rt1.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap rt1: %v", err)
-	}
-	if err := rt2.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap rt2: %v", err)
-	}
-
-	// Start both
+	// Start both (Start automatically performs initial sync)
 	if err := rt1.Start(ctx); err != nil {
 		t.Fatalf("start rt1: %v", err)
 	}
@@ -236,13 +329,10 @@ func TestRuntime_LifecycleAndRaceRegression(t *testing.T) {
 	rt, err := NewRuntime(source, RuntimeConfig{
 		PollInterval: 20 * time.Millisecond,
 		RetryBackoff: 5 * time.Millisecond,
+		MaxPolicyAge: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
-	}
-
-	if err := rt.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap: %v", err)
 	}
 
 	// Start
@@ -277,13 +367,10 @@ func TestRuntime_TransientFailureAndRetry(t *testing.T) {
 	rt, err := NewRuntime(source, RuntimeConfig{
 		PollInterval: 30 * time.Millisecond,
 		RetryBackoff: 10 * time.Millisecond,
+		MaxPolicyAge: 10 * time.Minute,
 	})
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
-	}
-
-	if err := rt.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap: %v", err)
 	}
 
 	if err := rt.Start(ctx); err != nil {

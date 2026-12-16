@@ -71,9 +71,14 @@ func (r *PostgresOutboxRepository) WriteEvent(
 	}
 
 	var version int64
-	err = tx.QueryRow(ctx, "SELECT nextval('authz_version_seq')").Scan(&version)
+	err = tx.QueryRow(ctx, `
+		UPDATE authz_policy_version
+		SET version = version + 1, updated_at = NOW()
+		WHERE id = 1
+		RETURNING version
+	`).Scan(&version)
 	if err != nil {
-		return 0, fmt.Errorf("nextval authz_version_seq: %w", err)
+		return 0, fmt.Errorf("increment authz_policy_version: %w", err)
 	}
 
 	eventID, err := uuid.NewV7()
@@ -155,12 +160,12 @@ func (r *PostgresOutboxRepository) MarkProcessed(ctx context.Context, ids []uuid
 	return nil
 }
 
-// GetLatestVersion returns the current version sequence value.
+// GetLatestVersion returns the current authoritative policy version.
 func (r *PostgresOutboxRepository) GetLatestVersion(ctx context.Context) (int64, error) {
 	var version int64
-	err := r.db.Pool().QueryRow(ctx, "SELECT COALESCE(MAX(version), 1) FROM authz_outbox").Scan(&version)
+	err := r.db.Pool().QueryRow(ctx, "SELECT version FROM authz_policy_version WHERE id = 1").Scan(&version)
 	if err != nil {
-		return 1, fmt.Errorf("get latest outbox version: %w", err)
+		return 1, fmt.Errorf("get latest policy version: %w", err)
 	}
 	return version, nil
 }

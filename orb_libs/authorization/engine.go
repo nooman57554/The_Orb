@@ -60,7 +60,7 @@ const (
 	PermTenantRoleAssignPerms = "tenant.role.assign_permissions"
 	PermTenantPermissionRead  = "permission.read"
 
-	// Agent & Workflow permissions (tenant-scoped)
+	// Agent & Workflow permissions (tenant-scoped business operations)
 	PermAgentRead       = "agent.read"
 	PermAgentCreate     = "agent.create"
 	PermAgentUpdate     = "agent.update"
@@ -113,6 +113,24 @@ var CanonicalCatalog = map[string]Scope{
 	PermWorkflowUpdate:  ScopeTenant,
 	PermWorkflowDelete:  ScopeTenant,
 	PermWorkflowExecute: ScopeTenant,
+}
+
+// tenantManagementToPlatformPerm maps permitted tenant-level management operations
+// to the corresponding platform permission that grants platform administrators authority to manage tenants.
+// Tenant business data and execution operations (workflows, agents) are strictly excluded.
+var tenantManagementToPlatformPerm = map[string]string{
+	PermTenantUserAssignRole:  PermPlatformRoleAssign,
+	PermTenantUserCreate:      PermPlatformRoleAssign,
+	PermTenantUserRemove:      PermPlatformRoleAssign,
+	PermTenantUserRead:        PermPlatformUserRead,
+	PermTenantRoleRead:        PermPlatformRoleRead,
+	PermTenantRoleCreate:      PermPlatformRoleCreate,
+	PermTenantRoleUpdate:      PermPlatformRoleUpdate,
+	PermTenantRoleDelete:      PermPlatformRoleDelete,
+	PermTenantRoleAssignPerms: PermPlatformRoleAssignPerms,
+	PermTenantRead:            PermPlatformTenantRead,
+	PermTenantUpdate:          PermPlatformTenantUpdate,
+	PermTenantPermissionRead:  PermPlatformRoleRead,
 }
 
 // ScopeOf returns the canonical scope of a permission name, or empty string if unknown.
@@ -232,7 +250,7 @@ func (e *LocalEngine) IsReady() bool {
 
 // Authorize evaluates an authorization request locally against the current policy snapshot.
 func (e *LocalEngine) Authorize(ctx context.Context, req AuthorizationRequest) (Decision, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 
 	// 1. Snapshot availability & freshness (Fail-closed)
 	snapshot, err := e.holder.Get()
@@ -247,68 +265,54 @@ func (e *LocalEngine) Authorize(ctx context.Context, req AuthorizationRequest) (
 	if e.cfg.MaxPolicyAge > 0 {
 		lastConfirmed := e.holder.LastSuccessfulRefresh()
 		if lastConfirmed.IsZero() {
-			lastConfirmed = snapshot.CreatedAt
+			lastConfirmed = snapshot.CreatedAt()
 		}
 		if now.Sub(lastConfirmed) > e.cfg.MaxPolicyAge {
 			return Decision{
 				Allowed:       false,
 				Reason:        ReasonPolicyStale,
-				PolicyVersion: snapshot.Version,
+				PolicyVersion: snapshot.Version(),
 				EvaluatedAt:   now,
 			}, ErrPolicyStale
 		}
 	}
 
-	// 2. Principal check
+	// 2. Principal check (Fail-closed)
 	if req.Principal == nil || !req.Principal.IsValid() {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonUnauthenticated,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
 	userIDStr := req.Principal.UserID.String()
 
-	// 3. User status check (if user status tracked in snapshot)
-	if userPolicy, exists := snapshot.Users[userIDStr]; exists {
-		if !userPolicy.Active {
-			return Decision{
-				Allowed:       false,
-				Reason:        ReasonUserInactive,
-				PolicyVersion: snapshot.Version,
-				EvaluatedAt:   now,
-			}, nil
-		}
+	// 3. User status check (Complete catalog: missing or inactive user must be denied)
+	userPolicy, exists := snapshot.GetUser(userIDStr)
+	if !exists || !userPolicy.Active {
+		return Decision{
+			Allowed:       false,
+			Reason:        ReasonUserInactive,
+			PolicyVersion: snapshot.Version(),
+			EvaluatedAt:   now,
+		}, nil
 	}
 
-	// 4. Resource ownership rule: Self-profile access
-	// A user reading their own profile resource is authorized by ownership invariant.
-	if req.ResourceType == "user" && req.ResourceID != "" && req.ResourceID == userIDStr {
-		if req.Permission == PermPlatformUserRead || req.Permission == PermTenantUserRead {
-			return Decision{
-				Allowed:       true,
-				Reason:        ReasonAllowed,
-				PolicyVersion: snapshot.Version,
-				EvaluatedAt:   now,
-			}, nil
-		}
-	}
-
-	// 5. Permission scope resolution from snapshot or canonical catalog
+	// 4. Permission scope resolution from snapshot or canonical catalog
 	permissionName := strings.TrimSpace(req.Permission)
 	if permissionName == "" {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonUnknownPermission,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
 	var permScope Scope
-	if permDef, exists := snapshot.Permissions[permissionName]; exists {
+	if permDef, exists := snapshot.GetPermission(permissionName); exists {
 		permScope = permDef.Scope
 	} else if catScope, exists := ScopeOf(permissionName); exists {
 		permScope = catScope
@@ -316,22 +320,22 @@ func (e *LocalEngine) Authorize(ctx context.Context, req AuthorizationRequest) (
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonUnknownPermission,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
-	// 6. Evaluate based on scope
+	// 5. Evaluate based on scope
 	switch permScope {
 	case ScopePlatform:
-		return e.authorizePlatform(snapshot, userIDStr, permissionName, now)
+		return e.authorizePlatform(snapshot, req, userIDStr, permissionName, now)
 	case ScopeTenant:
-		return e.authorizeTenant(snapshot, userIDStr, req.TenantID, permissionName, now)
+		return e.authorizeTenant(snapshot, req, userIDStr, req.TenantID, permissionName, now)
 	default:
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonRoleScopeMismatch,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
@@ -339,26 +343,39 @@ func (e *LocalEngine) Authorize(ctx context.Context, req AuthorizationRequest) (
 
 func (e *LocalEngine) authorizePlatform(
 	snapshot *PolicySnapshot,
+	req AuthorizationRequest,
 	userIDStr string,
 	permission string,
 	now time.Time,
 ) (Decision, error) {
-	roleID, hasRole := snapshot.PlatformAssignments[userIDStr]
+	// Narrow self-profile rule: user reading their own platform user profile
+	if req.ResourceType == "user" && req.ResourceID != "" && req.ResourceID == userIDStr {
+		if permission == PermPlatformUserRead {
+			return Decision{
+				Allowed:       true,
+				Reason:        ReasonAllowed,
+				PolicyVersion: snapshot.Version(),
+				EvaluatedAt:   now,
+			}, nil
+		}
+	}
+
+	roleID, hasRole := snapshot.GetPlatformAssignment(userIDStr)
 	if !hasRole || roleID == "" {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonNoPlatformRole,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
-	role, exists := snapshot.Roles[roleID]
+	role, exists := snapshot.GetRole(roleID)
 	if !exists {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonNoPlatformRole,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
@@ -367,7 +384,7 @@ func (e *LocalEngine) authorizePlatform(
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonRoleScopeMismatch,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
@@ -377,7 +394,7 @@ func (e *LocalEngine) authorizePlatform(
 			return Decision{
 				Allowed:       true,
 				Reason:        ReasonAllowed,
-				PolicyVersion: snapshot.Version,
+				PolicyVersion: snapshot.Version(),
 				EvaluatedAt:   now,
 			}, nil
 		}
@@ -386,13 +403,14 @@ func (e *LocalEngine) authorizePlatform(
 	return Decision{
 		Allowed:       false,
 		Reason:        ReasonMissingPermission,
-		PolicyVersion: snapshot.Version,
+		PolicyVersion: snapshot.Version(),
 		EvaluatedAt:   now,
 	}, nil
 }
 
 func (e *LocalEngine) authorizeTenant(
 	snapshot *PolicySnapshot,
+	req AuthorizationRequest,
 	userIDStr string,
 	rawTenantID string,
 	permission string,
@@ -403,58 +421,80 @@ func (e *LocalEngine) authorizeTenant(
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonMissingTenantScope,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 	tenantIDStr := tenantUUID.String()
 
-	// Tenant active status check (fail-closed if tenant inactive or missing from populated catalog)
-	if tenantPolicy, exists := snapshot.Tenants[tenantIDStr]; exists {
-		if !tenantPolicy.Active {
-			return Decision{
-				Allowed:       false,
-				Reason:        ReasonTenantInactive,
-				PolicyVersion: snapshot.Version,
-				EvaluatedAt:   now,
-			}, nil
-		}
-	} else if len(snapshot.Tenants) > 0 {
+	// Tenant existence and active status check (fail-closed if missing or inactive)
+	tenantPolicy, exists := snapshot.GetTenant(tenantIDStr)
+	if !exists || !tenantPolicy.Active {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonTenantInactive,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
-	// Tenant assignment lookup
-	userTenantRoles, hasTenantMap := snapshot.TenantAssignments[userIDStr]
-	if !hasTenantMap {
+	// Path A: Platform-level tenant management authority.
+	// Platform admins holding the corresponding platform permission may manage tenant configuration
+	// and tenant membership without requiring tenant membership.
+	// Sensitive tenant business resources (agents, workflows) do not map and are never accessible via platform roles.
+	if platRoleID, hasPlatRole := snapshot.GetPlatformAssignment(userIDStr); hasPlatRole {
+		if platRole, exists := snapshot.GetRole(platRoleID); exists && platRole.Scope == RoleScopePlatform {
+			if reqPlatPerm, canManage := tenantManagementToPlatformPerm[permission]; canManage {
+				for _, p := range platRole.Permissions {
+					if p == reqPlatPerm {
+						return Decision{
+							Allowed:       true,
+							Reason:        ReasonAllowed,
+							PolicyVersion: snapshot.Version(),
+							EvaluatedAt:   now,
+						}, nil
+					}
+				}
+			}
+		}
+	}
+
+	// Path B: Tenant self-profile access.
+	// A user reading their own profile within a tenant must be an active member of that tenant.
+	if req.ResourceType == "user" && req.ResourceID != "" && req.ResourceID == userIDStr && permission == PermTenantUserRead {
+		if _, hasMemberRole := snapshot.GetTenantAssignment(userIDStr, tenantIDStr); hasMemberRole {
+			return Decision{
+				Allowed:       true,
+				Reason:        ReasonAllowed,
+				PolicyVersion: snapshot.Version(),
+				EvaluatedAt:   now,
+			}, nil
+		}
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonNoTenantRole,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
-	roleID, hasRole := userTenantRoles[tenantIDStr]
+	// Path C: Tenant role assignment path.
+	roleID, hasRole := snapshot.GetTenantAssignment(userIDStr, tenantIDStr)
 	if !hasRole || roleID == "" {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonNoTenantRole,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
 
-	role, exists := snapshot.Roles[roleID]
+	role, exists := snapshot.GetRole(roleID)
 	if !exists {
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonNoTenantRole,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
@@ -463,7 +503,7 @@ func (e *LocalEngine) authorizeTenant(
 		return Decision{
 			Allowed:       false,
 			Reason:        ReasonRoleScopeMismatch,
-			PolicyVersion: snapshot.Version,
+			PolicyVersion: snapshot.Version(),
 			EvaluatedAt:   now,
 		}, nil
 	}
@@ -474,7 +514,7 @@ func (e *LocalEngine) authorizeTenant(
 			return Decision{
 				Allowed:       false,
 				Reason:        ReasonCustomRoleWrongTenant,
-				PolicyVersion: snapshot.Version,
+				PolicyVersion: snapshot.Version(),
 				EvaluatedAt:   now,
 			}, nil
 		}
@@ -485,7 +525,7 @@ func (e *LocalEngine) authorizeTenant(
 			return Decision{
 				Allowed:       true,
 				Reason:        ReasonAllowed,
-				PolicyVersion: snapshot.Version,
+				PolicyVersion: snapshot.Version(),
 				EvaluatedAt:   now,
 			}, nil
 		}
@@ -494,7 +534,7 @@ func (e *LocalEngine) authorizeTenant(
 	return Decision{
 		Allowed:       false,
 		Reason:        ReasonMissingPermission,
-		PolicyVersion: snapshot.Version,
+		PolicyVersion: snapshot.Version(),
 		EvaluatedAt:   now,
 	}, nil
 }

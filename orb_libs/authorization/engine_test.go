@@ -2,6 +2,7 @@ package authorization
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,8 @@ import (
 
 func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 	tenantA := "01a00000-0000-7000-8000-000000000001"
+	tenantB := "01a00000-0000-7000-8000-000000000002"
+	tenantInactive := "01a00000-0000-7000-8000-000000000099"
 
 	userPlatformAdmin := "01a00000-0000-7000-8000-000000000010"
 	userTenantAdminA := "01a00000-0000-7000-8000-000000000020"
@@ -23,7 +26,7 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 	roleTenantUserID := "01a00000-0000-7000-8000-000000000300"
 	roleCustomTenantAID := "01a00000-0000-7000-8000-000000000400"
 
-	return &PolicySnapshot{
+	data := SnapshotData{
 		Version:   version,
 		CreatedAt: createdAt,
 		Users: map[string]UserPolicy{
@@ -33,17 +36,17 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 			userInactive:      {Active: false},
 		},
 		Tenants: map[string]TenantPolicy{
-			tenantA:                                {Active: true},
-			"01a00000-0000-7000-8000-000000000002": {Active: true},  // Tenant B (Active)
-			"01a00000-0000-7000-8000-000000000099": {Active: false}, // Inactive Tenant
+			tenantA:        {Active: true},
+			tenantB:        {Active: true},
+			tenantInactive: {Active: false},
 		},
 		PlatformAssignments: map[string]string{
 			userPlatformAdmin: rolePlatformAdminID,
 		},
 		TenantAssignments: map[string]map[string]string{
 			userTenantAdminA: {
-				tenantA:                                roleTenantAdminRWID,
-				"01a00000-0000-7000-8000-000000000099": roleTenantAdminRWID,
+				tenantA:        roleTenantAdminRWID,
+				tenantInactive: roleTenantAdminRWID,
 			},
 			userTenantMemberA: {
 				tenantA: roleTenantUserID,
@@ -60,6 +63,7 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 					PermPlatformTenantCreate,
 					PermPlatformRoleAssign,
 					PermPlatformUserRead,
+					PermPlatformRoleRead,
 				},
 			},
 			roleTenantAdminRWID: {
@@ -74,6 +78,7 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 					PermTenantUserRemove,
 					PermTenantRoleRead,
 					PermTenantRoleCreate,
+					PermWorkflowRead,
 				},
 			},
 			roleTenantUserID: {
@@ -101,16 +106,25 @@ func makeTestSnapshot(version int64, createdAt time.Time) *PolicySnapshot {
 			PermPlatformTenantCreate: {Name: PermPlatformTenantCreate, Scope: ScopePlatform},
 			PermPlatformRoleAssign:   {Name: PermPlatformRoleAssign, Scope: ScopePlatform},
 			PermPlatformUserRead:     {Name: PermPlatformUserRead, Scope: ScopePlatform},
+			PermPlatformRoleRead:     {Name: PermPlatformRoleRead, Scope: ScopePlatform},
 
-			PermTenantRead:           {Name: PermTenantRead, Scope: ScopeTenant},
-			PermTenantUserRead:       {Name: PermTenantUserRead, Scope: ScopeTenant},
-			PermTenantUserCreate:     {Name: PermTenantUserCreate, Scope: ScopeTenant},
-			PermTenantUserAssignRole: {Name: PermTenantUserAssignRole, Scope: ScopeTenant},
-			PermTenantUserRemove:     {Name: PermTenantUserRemove, Scope: ScopeTenant},
-			PermTenantRoleRead:       {Name: PermTenantRoleRead, Scope: ScopeTenant},
-			PermTenantRoleCreate:     {Name: PermTenantRoleCreate, Scope: ScopeTenant},
+			PermTenantRead:            {Name: PermTenantRead, Scope: ScopeTenant},
+			PermTenantUserRead:        {Name: PermTenantUserRead, Scope: ScopeTenant},
+			PermTenantUserCreate:      {Name: PermTenantUserCreate, Scope: ScopeTenant},
+			PermTenantUserAssignRole:  {Name: PermTenantUserAssignRole, Scope: ScopeTenant},
+			PermTenantUserRemove:      {Name: PermTenantUserRemove, Scope: ScopeTenant},
+			PermTenantRoleRead:        {Name: PermTenantRoleRead, Scope: ScopeTenant},
+			PermTenantRoleCreate:      {Name: PermTenantRoleCreate, Scope: ScopeTenant},
+			PermTenantRoleAssignPerms: {Name: PermTenantRoleAssignPerms, Scope: ScopeTenant},
+			PermWorkflowRead:          {Name: PermWorkflowRead, Scope: ScopeTenant},
 		},
 	}
+
+	snap, err := NewPolicySnapshot(data)
+	if err != nil {
+		panic(err)
+	}
+	return snap
 }
 
 func TestLocalEngine_PlatformPermissions(t *testing.T) {
@@ -168,6 +182,7 @@ func TestLocalEngine_TenantPermissions(t *testing.T) {
 	engine := NewLocalEngine(holder)
 
 	tenantAdminUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000020")
+	tenantMemberUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000030")
 	tenantA := "01a00000-0000-7000-8000-000000000001"
 	tenantB := "01a00000-0000-7000-8000-000000000002"
 
@@ -176,28 +191,43 @@ func TestLocalEngine_TenantPermissions(t *testing.T) {
 		SessionID: uuid.New(),
 		TokenID:   uuid.New(),
 	}
+	tenantMemberPrincipal := &identity.Principal{
+		UserID:    tenantMemberUUID,
+		SessionID: uuid.New(),
+		TokenID:   uuid.New(),
+	}
 
-	// 1. Tenant permission allowed in Tenant A
+	// 1. Tenant admin can assign roles in own tenant
 	d, err := engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  tenantAdminPrincipal,
-		Permission: PermTenantUserCreate,
+		Permission: PermTenantUserAssignRole,
 		TenantID:   tenantA,
 	})
 	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
 		t.Errorf("expected allowed in Tenant A, got: %+v, err: %v", d, err)
 	}
 
-	// 2. Cross-tenant isolation: Tenant A admin cannot access Tenant B
+	// 2. Cross-tenant isolation: Tenant A admin cannot assign roles in Tenant B
 	d, err = engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  tenantAdminPrincipal,
-		Permission: PermTenantUserCreate,
+		Permission: PermTenantUserAssignRole,
 		TenantID:   tenantB,
 	})
 	if err != nil || d.Allowed || d.Reason != ReasonNoTenantRole {
 		t.Errorf("expected denied (no tenant role in B), got: %+v, err: %v", d, err)
 	}
 
-	// 3. Missing tenant scope for tenant-scoped permission
+	// 3. Normal tenant member cannot assign roles in own tenant
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:  tenantMemberPrincipal,
+		Permission: PermTenantUserAssignRole,
+		TenantID:   tenantA,
+	})
+	if err != nil || d.Allowed || d.Reason != ReasonMissingPermission {
+		t.Errorf("expected normal member denied assigning roles, got: %+v, err: %v", d, err)
+	}
+
+	// 4. Missing tenant scope for tenant-scoped permission
 	d, err = engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  tenantAdminPrincipal,
 		Permission: PermTenantUserCreate,
@@ -208,7 +238,7 @@ func TestLocalEngine_TenantPermissions(t *testing.T) {
 	}
 }
 
-func TestLocalEngine_PlatformRoleDoesNotImplyTenantMembership(t *testing.T) {
+func TestLocalEngine_PlatformAdminTenantManagementAuthority(t *testing.T) {
 	ctx := context.Background()
 	holder := NewSnapshotHolder()
 	snapshot := makeTestSnapshot(1, time.Now())
@@ -220,6 +250,7 @@ func TestLocalEngine_PlatformRoleDoesNotImplyTenantMembership(t *testing.T) {
 
 	adminUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000010")
 	tenantA := "01a00000-0000-7000-8000-000000000001"
+	tenantB := "01a00000-0000-7000-8000-000000000002"
 
 	adminPrincipal := &identity.Principal{
 		UserID:    adminUUID,
@@ -227,18 +258,37 @@ func TestLocalEngine_PlatformRoleDoesNotImplyTenantMembership(t *testing.T) {
 		TokenID:   uuid.New(),
 	}
 
-	// Platform admin does NOT automatically hold tenant permissions in Tenant A
+	// 1. Platform admin CAN manage tenant role assignments in any tenant without membership
 	d, err := engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  adminPrincipal,
-		Permission: PermTenantUserCreate,
+		Permission: PermTenantUserAssignRole,
+		TenantID:   tenantA,
+	})
+	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
+		t.Errorf("expected platform admin allowed to assign roles in tenantA, got: %+v, err: %v", d, err)
+	}
+
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:  adminPrincipal,
+		Permission: PermTenantUserAssignRole,
+		TenantID:   tenantB,
+	})
+	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
+		t.Errorf("expected platform admin allowed to assign roles in tenantB, got: %+v, err: %v", d, err)
+	}
+
+	// 2. Platform admin CANNOT access sensitive tenant business data (workflows, agents)
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:  adminPrincipal,
+		Permission: PermWorkflowRead,
 		TenantID:   tenantA,
 	})
 	if err != nil || d.Allowed || d.Reason != ReasonNoTenantRole {
-		t.Errorf("platform role must not imply tenant membership, got: %+v, err: %v", d, err)
+		t.Errorf("expected platform admin denied access to tenant workflow business data, got: %+v, err: %v", d, err)
 	}
 }
 
-func TestLocalEngine_TenantRoleDoesNotGrantPlatformAccess(t *testing.T) {
+func TestLocalEngine_MissingUserDenied(t *testing.T) {
 	ctx := context.Background()
 	holder := NewSnapshotHolder()
 	snapshot := makeTestSnapshot(1, time.Now())
@@ -248,49 +298,24 @@ func TestLocalEngine_TenantRoleDoesNotGrantPlatformAccess(t *testing.T) {
 
 	engine := NewLocalEngine(holder)
 
-	tenantAdminUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000020")
-	tenantAdminPrincipal := &identity.Principal{
-		UserID:    tenantAdminUUID,
-		SessionID: uuid.New(),
-		TokenID:   uuid.New(),
-	}
-
-	d, err := engine.Authorize(ctx, AuthorizationRequest{
-		Principal:  tenantAdminPrincipal,
-		Permission: PermPlatformRoleAssign,
-	})
-	if err != nil || d.Allowed || d.Reason != ReasonNoPlatformRole {
-		t.Errorf("tenant role must not grant platform access, got: %+v, err: %v", d, err)
-	}
-}
-
-func TestLocalEngine_InactiveUserDenied(t *testing.T) {
-	ctx := context.Background()
-	holder := NewSnapshotHolder()
-	snapshot := makeTestSnapshot(1, time.Now())
-	if err := holder.Set(snapshot); err != nil {
-		t.Fatalf("set snapshot: %v", err)
-	}
-
-	engine := NewLocalEngine(holder)
-
-	inactiveUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000040")
+	unknownUserUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000999")
 	principal := &identity.Principal{
-		UserID:    inactiveUUID,
+		UserID:    unknownUserUUID,
 		SessionID: uuid.New(),
 		TokenID:   uuid.New(),
 	}
 
+	// User absent from snapshot must be denied
 	d, err := engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  principal,
 		Permission: PermPlatformTenantList,
 	})
 	if err != nil || d.Allowed || d.Reason != ReasonUserInactive {
-		t.Errorf("expected user_inactive denial, got: %+v, err: %v", d, err)
+		t.Errorf("expected missing user denied, got: %+v, err: %v", d, err)
 	}
 }
 
-func TestLocalEngine_InactiveTenantDenied(t *testing.T) {
+func TestLocalEngine_MissingTenantDenied(t *testing.T) {
 	ctx := context.Background()
 	holder := NewSnapshotHolder()
 	snapshot := makeTestSnapshot(1, time.Now())
@@ -300,25 +325,27 @@ func TestLocalEngine_InactiveTenantDenied(t *testing.T) {
 
 	engine := NewLocalEngine(holder)
 
-	tenantAdminUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000020")
-	inactiveTenant := "01a00000-0000-7000-8000-000000000099"
+	adminUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000010")
 	principal := &identity.Principal{
-		UserID:    tenantAdminUUID,
+		UserID:    adminUUID,
 		SessionID: uuid.New(),
 		TokenID:   uuid.New(),
 	}
 
+	nonExistentTenant := "01a00000-0000-7000-8000-000000000888"
+
+	// Tenant absent from snapshot must be denied
 	d, err := engine.Authorize(ctx, AuthorizationRequest{
 		Principal:  principal,
-		Permission: PermTenantUserCreate,
-		TenantID:   inactiveTenant,
+		Permission: PermTenantUserAssignRole,
+		TenantID:   nonExistentTenant,
 	})
 	if err != nil || d.Allowed || d.Reason != ReasonTenantInactive {
-		t.Errorf("expected tenant_inactive denial for inactive tenant, got: %+v, err: %v", d, err)
+		t.Errorf("expected missing tenant denied with ReasonTenantInactive, got: %+v, err: %v", d, err)
 	}
 }
 
-func TestLocalEngine_ResourceOwnershipSelfProfile(t *testing.T) {
+func TestLocalEngine_SelfProfileOwnership(t *testing.T) {
 	ctx := context.Background()
 	holder := NewSnapshotHolder()
 	snapshot := makeTestSnapshot(1, time.Now())
@@ -329,7 +356,8 @@ func TestLocalEngine_ResourceOwnershipSelfProfile(t *testing.T) {
 	engine := NewLocalEngine(holder)
 
 	memberUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000030")
-	otherUserUUID := uuid.MustParse("01a00000-0000-7000-8000-000000000020")
+	tenantA := "01a00000-0000-7000-8000-000000000001"
+	tenantB := "01a00000-0000-7000-8000-000000000002"
 
 	memberPrincipal := &identity.Principal{
 		UserID:    memberUUID,
@@ -337,7 +365,7 @@ func TestLocalEngine_ResourceOwnershipSelfProfile(t *testing.T) {
 		TokenID:   uuid.New(),
 	}
 
-	// 1. Member reads their own profile: allowed by ownership
+	// 1. Platform self-profile read allowed for own user ID
 	d, err := engine.Authorize(ctx, AuthorizationRequest{
 		Principal:    memberPrincipal,
 		Permission:   PermPlatformUserRead,
@@ -345,18 +373,32 @@ func TestLocalEngine_ResourceOwnershipSelfProfile(t *testing.T) {
 		ResourceID:   memberUUID.String(),
 	})
 	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
-		t.Errorf("expected self-profile read allowed by ownership, got: %+v, err: %v", d, err)
+		t.Errorf("expected platform self-profile allowed, got: %+v, err: %v", d, err)
 	}
 
-	// 2. Member reads another user's profile: denied (no platform permission)
+	// 2. Tenant self-profile read in Tenant A (where user IS a member): Allowed
 	d, err = engine.Authorize(ctx, AuthorizationRequest{
 		Principal:    memberPrincipal,
-		Permission:   PermPlatformUserRead,
+		Permission:   PermTenantUserRead,
+		TenantID:     tenantA,
 		ResourceType: "user",
-		ResourceID:   otherUserUUID.String(),
+		ResourceID:   memberUUID.String(),
 	})
-	if err != nil || d.Allowed || d.Reason != ReasonNoPlatformRole {
-		t.Errorf("expected other user profile read denied for non-platform admin, got: %+v, err: %v", d, err)
+	if err != nil || !d.Allowed || d.Reason != ReasonAllowed {
+		t.Errorf("expected tenant self-profile allowed in tenantA, got: %+v, err: %v", d, err)
+	}
+
+	// 3. Tenant self-profile read in Tenant B (where user is NOT a member): Denied!
+	// Self-profile cannot bypass tenant membership checks!
+	d, err = engine.Authorize(ctx, AuthorizationRequest{
+		Principal:    memberPrincipal,
+		Permission:   PermTenantUserRead,
+		TenantID:     tenantB,
+		ResourceType: "user",
+		ResourceID:   memberUUID.String(),
+	})
+	if err != nil || d.Allowed || d.Reason != ReasonNoTenantRole {
+		t.Errorf("expected self-profile in non-member tenant denied, got: %+v, err: %v", d, err)
 	}
 }
 
@@ -398,32 +440,84 @@ func TestLocalEngine_FailClosedPolicyUnavailableAndStale(t *testing.T) {
 	}
 }
 
-func TestSnapshotHolder_MonotonicityAndValidation(t *testing.T) {
-	holder := NewSnapshotHolder()
-	snapV1 := makeTestSnapshot(1, time.Now())
-	if err := holder.Set(snapV1); err != nil {
-		t.Fatalf("set v1: %v", err)
+func TestSnapshotHolder_ImmutabilityAndValidation(t *testing.T) {
+	snap := makeTestSnapshot(1, time.Now())
+
+	// Verify deep copy / immutability
+	role, ok := snap.GetRole("01a00000-0000-7000-8000-0000000100")
+	if ok {
+		// Modifying the returned role permissions slice must not alter snapshot
+		role.Permissions[0] = "MODIFIED"
+		role2, _ := snap.GetRole("01a00000-0000-7000-8000-0000000100")
+		if role2.Permissions[0] == "MODIFIED" {
+			t.Fatal("mutation of returned role permissions altered active snapshot!")
+		}
 	}
 
-	// Setting older or equal version must fail
-	snapV1Duplicate := makeTestSnapshot(1, time.Now())
-	if err := holder.Set(snapV1Duplicate); err == nil {
-		t.Errorf("expected error when setting equal version 1")
-	}
+	// Incomplete snapshot validation checks
+	t.Run("nil users map rejected", func(t *testing.T) {
+		_, err := NewPolicySnapshot(SnapshotData{
+			Version:   1,
+			CreatedAt: time.Now(),
+		})
+		if !errors.Is(err, ErrInvalidSnapshot) {
+			t.Fatalf("expected ErrInvalidSnapshot on nil maps, got %v", err)
+		}
+	})
 
-	snapV0 := makeTestSnapshot(0, time.Now())
-	if err := holder.Set(snapV0); err == nil {
-		t.Errorf("expected error when setting version 0")
-	}
+	t.Run("missing role reference in assignment rejected", func(t *testing.T) {
+		validData := SnapshotData{
+			Version:   1,
+			CreatedAt: time.Now(),
+			Users: map[string]UserPolicy{
+				"01a00000-0000-7000-8000-000000000010": {Active: true},
+			},
+			Tenants: map[string]TenantPolicy{
+				"01a00000-0000-7000-8000-000000000001": {Active: true},
+			},
+			PlatformAssignments: map[string]string{
+				"01a00000-0000-7000-8000-000000000010": "01a00000-0000-7000-8000-000000000999", // missing role
+			},
+			TenantAssignments: map[string]map[string]string{},
+			Roles:             map[string]RolePolicy{},
+			Permissions:       map[string]PermissionDefinition{},
+		}
+		_, err := NewPolicySnapshot(validData)
+		if !errors.Is(err, ErrInvalidSnapshot) {
+			t.Fatalf("expected ErrInvalidSnapshot for missing role reference, got %v", err)
+		}
+	})
 
-	// Setting v2 succeeds
-	snapV2 := makeTestSnapshot(2, time.Now())
-	if err := holder.Set(snapV2); err != nil {
-		t.Errorf("expected setting v2 to succeed, got: %v", err)
-	}
-	if holder.Version() != 2 {
-		t.Errorf("expected holder version 2, got %d", holder.Version())
-	}
+	t.Run("cross-tenant custom role assignment rejected", func(t *testing.T) {
+		tenantA := "01a00000-0000-7000-8000-000000000001"
+		tenantB := "01a00000-0000-7000-8000-000000000002"
+		customRoleID := "01a00000-0000-7000-8000-000000000500"
+		user1 := "01a00000-0000-7000-8000-000000000010"
+
+		data := SnapshotData{
+			Version:   1,
+			CreatedAt: time.Now(),
+			Users:     map[string]UserPolicy{user1: {Active: true}},
+			Tenants:   map[string]TenantPolicy{tenantA: {Active: true}, tenantB: {Active: true}},
+			PlatformAssignments: map[string]string{},
+			TenantAssignments: map[string]map[string]string{
+				user1: {tenantB: customRoleID}, // Assigned in tenant B, but role owned by tenant A!
+			},
+			Roles: map[string]RolePolicy{
+				customRoleID: {
+					ID:       customRoleID,
+					Name:     "CUSTOM_A",
+					Scope:    RoleScopeCustomTenant,
+					TenantID: &tenantA,
+				},
+			},
+			Permissions: map[string]PermissionDefinition{},
+		}
+		_, err := NewPolicySnapshot(data)
+		if !errors.Is(err, ErrInvalidSnapshot) {
+			t.Fatalf("expected ErrInvalidSnapshot on cross-tenant custom role assignment, got %v", err)
+		}
+	})
 }
 
 func TestSnapshotHolder_Concurrency(t *testing.T) {

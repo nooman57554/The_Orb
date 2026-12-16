@@ -29,11 +29,11 @@ func NewSnapshotLoader(db DB) *SnapshotLoader {
 	return &SnapshotLoader{db: db}
 }
 
-// GetLatestVersion queries the current policy version from the outbox sequence table.
+// GetLatestVersion queries the current authoritative policy version from the dedicated policy version table.
 // If the query fails, it propagates the error and does not substitute a default version.
 func (l *SnapshotLoader) GetLatestVersion(ctx context.Context) (int64, error) {
 	var version int64
-	err := l.db.QueryRow(ctx, "SELECT COALESCE(MAX(version), 1) FROM authz_outbox").Scan(&version)
+	err := l.db.QueryRow(ctx, "SELECT version FROM authz_policy_version WHERE id = 1").Scan(&version)
 	if err != nil {
 		return 0, fmt.Errorf("query latest policy version: %w", err)
 	}
@@ -41,7 +41,7 @@ func (l *SnapshotLoader) GetLatestVersion(ctx context.Context) (int64, error) {
 }
 
 // LoadSnapshot loads a complete, transactionally consistent snapshot using a REPEATABLE READ read-only transaction.
-// All policy tables and the policy version are read from a single MVCC snapshot.
+// All policy tables and the authoritative policy version are read from a single MVCC snapshot.
 func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.PolicySnapshot, error) {
 	tx, err := l.db.BeginTx(ctx, pgx.TxOptions{
 		IsoLevel:   pgx.RepeatableRead,
@@ -52,14 +52,14 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	}
 	defer tx.Rollback(ctx)
 
-	// 1. Determine current version within the same consistent read transaction
+	// 1. Determine authoritative version within the same consistent read transaction
 	var version int64
-	err = tx.QueryRow(ctx, "SELECT COALESCE(MAX(version), 1) FROM authz_outbox").Scan(&version)
+	err = tx.QueryRow(ctx, "SELECT version FROM authz_policy_version WHERE id = 1").Scan(&version)
 	if err != nil {
 		return nil, fmt.Errorf("query policy version: %w", err)
 	}
 
-	snapshot := &authorization.PolicySnapshot{
+	data := authorization.SnapshotData{
 		Version:             version,
 		CreatedAt:           time.Now().UTC(),
 		Users:               make(map[string]authorization.UserPolicy),
@@ -82,7 +82,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		if err := permRows.Scan(&name, &scope); err != nil {
 			return nil, fmt.Errorf("scan permission: %w", err)
 		}
-		snapshot.Permissions[name] = authorization.PermissionDefinition{
+		data.Permissions[name] = authorization.PermissionDefinition{
 			Name:  name,
 			Scope: authorization.Scope(scope),
 		}
@@ -115,7 +115,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			tidStr = &s
 		}
 
-		snapshot.Roles[roleID.String()] = authorization.RolePolicy{
+		data.Roles[roleID.String()] = authorization.RolePolicy{
 			ID:          roleID.String(),
 			Name:        name,
 			Scope:       authorization.RoleScope(scope),
@@ -147,9 +147,9 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			return nil, fmt.Errorf("scan role permission: %w", err)
 		}
 		roleKey := roleID.String()
-		if role, exists := snapshot.Roles[roleKey]; exists {
+		if role, exists := data.Roles[roleKey]; exists {
 			role.Permissions = append(role.Permissions, permName)
-			snapshot.Roles[roleKey] = role
+			data.Roles[roleKey] = role
 		}
 	}
 	if err := rpRows.Err(); err != nil {
@@ -171,7 +171,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		if err := userRows.Scan(&userID, &status); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
-		snapshot.Users[userID.String()] = authorization.UserPolicy{
+		data.Users[userID.String()] = authorization.UserPolicy{
 			Active: status == "active",
 		}
 	}
@@ -194,7 +194,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		if err := tenantRows.Scan(&tenantID, &status); err != nil {
 			return nil, fmt.Errorf("scan tenant: %w", err)
 		}
-		snapshot.Tenants[tenantID.String()] = authorization.TenantPolicy{
+		data.Tenants[tenantID.String()] = authorization.TenantPolicy{
 			Active: status == "active",
 		}
 	}
@@ -217,7 +217,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		if err := pRows.Scan(&userID, &roleID); err != nil {
 			return nil, fmt.Errorf("scan platform role assignment: %w", err)
 		}
-		snapshot.PlatformAssignments[userID.String()] = roleID.String()
+		data.PlatformAssignments[userID.String()] = roleID.String()
 	}
 	if err := pRows.Err(); err != nil {
 		return nil, fmt.Errorf("platform assignments rows error: %w", err)
@@ -241,18 +241,24 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		}
 		uKey := userID.String()
 		tKey := tenantID.String()
-		if _, exists := snapshot.TenantAssignments[uKey]; !exists {
-			snapshot.TenantAssignments[uKey] = make(map[string]string)
+		if _, exists := data.TenantAssignments[uKey]; !exists {
+			data.TenantAssignments[uKey] = make(map[string]string)
 		}
-		snapshot.TenantAssignments[uKey][tKey] = roleID.String()
+		data.TenantAssignments[uKey][tKey] = roleID.String()
 	}
 	if err := tRows.Err(); err != nil {
 		return nil, fmt.Errorf("tenant assignments rows error: %w", err)
 	}
 
-	// 9. Validate structural and invariant integrity
-	if err := snapshot.Validate(); err != nil {
+	// 9. Build and validate immutable snapshot
+	snapshot, err := authorization.NewPolicySnapshot(data)
+	if err != nil {
 		return nil, fmt.Errorf("validate loaded snapshot: %w", err)
+	}
+
+	// Commit consistent read transaction only after all reads and validation succeed
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit snapshot read tx: %w", err)
 	}
 
 	return snapshot, nil

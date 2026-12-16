@@ -102,7 +102,7 @@ func (h *TenantUserHandler) ProvisionUser(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	member, err := h.tenantUserService.ProvisionTenantUser(r.Context(), principal, tenantID, email, req.Password, roleID)
+	member, err := h.tenantUserService.ProvisionTenantUser(r.Context(), tenantID, email, req.Password, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrTenantNotFound):
@@ -115,12 +115,8 @@ func (h *TenantUserHandler) ProvisionUser(w http.ResponseWriter, r *http.Request
 			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "Platform roles cannot be assigned to tenant users.")
 		case errors.Is(err, service.ErrInvalidRoleForTenant):
 			httpx.WriteProblem(w, http.StatusBadRequest, "Invalid Role", "The specified custom role does not belong to this tenant.")
-		case errors.Is(err, service.ErrCannotDelegateRole):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have authority to delegate one or more permissions in this role.")
 		case errors.Is(err, service.ErrUserAlreadyExists):
 			httpx.WriteProblem(w, http.StatusConflict, "User Already Exists", "A user with this email already exists.")
-		case errors.Is(err, service.ErrForbidden):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have permission to provision users.")
 		default:
 			httpx.WriteProblem(w, http.StatusInternalServerError, "Internal Server Error", "An unexpected error occurred.")
 		}
@@ -189,7 +185,7 @@ func (h *TenantUserHandler) GetUser(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, formatMember(member))
 }
 
-// AddMember allows platform admins to assign an existing user to any tenant.
+// AddMember assigns an existing user to a tenant with the specified role.
 func (h *TenantUserHandler) AddMember(w http.ResponseWriter, r *http.Request) {
 	principal, ok := identity.PrincipalFromContext(r.Context())
 	if !ok || principal == nil || !principal.IsValid() {
@@ -220,7 +216,7 @@ func (h *TenantUserHandler) AddMember(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	member, err := h.tenantUserService.AddTenantMember(r.Context(), principal, tenantID, userID, roleID)
+	member, err := h.tenantUserService.AddTenantMember(r.Context(), tenantID, userID, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrTenantNotFound):
@@ -237,10 +233,6 @@ func (h *TenantUserHandler) AddMember(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "Platform roles cannot be assigned to tenant users.")
 		case errors.Is(err, service.ErrInvalidRoleForTenant):
 			httpx.WriteProblem(w, http.StatusBadRequest, "Invalid Role", "The specified custom role does not belong to this tenant.")
-		case errors.Is(err, service.ErrCannotDelegateRole):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have authority to delegate this role.")
-		case errors.Is(err, service.ErrForbidden):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "Only platform admins can assign existing users to a tenant.")
 		default:
 			httpx.WriteProblem(w, http.StatusInternalServerError, "Internal Server Error", "An unexpected error occurred.")
 		}
@@ -281,7 +273,7 @@ func (h *TenantUserHandler) ChangeRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	member, err := h.tenantUserService.ChangeTenantUserRole(r.Context(), principal, tenantID, userID, roleID)
+	member, err := h.tenantUserService.ChangeTenantUserRole(r.Context(), tenantID, userID, roleID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrTenantNotFound):
@@ -294,8 +286,6 @@ func (h *TenantUserHandler) ChangeRole(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "Platform roles cannot be assigned to tenant users.")
 		case errors.Is(err, service.ErrInvalidRoleForTenant):
 			httpx.WriteProblem(w, http.StatusBadRequest, "Invalid Role", "The specified custom role does not belong to this tenant.")
-		case errors.Is(err, service.ErrCannotDelegateRole):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have authority to delegate this role.")
 		case errors.Is(err, service.ErrInactiveUser):
 			httpx.WriteProblem(w, http.StatusBadRequest, "Inactive User", "The target user is inactive.")
 		case errors.Is(err, service.ErrCannotRemoveLastAdmin):
@@ -328,15 +318,13 @@ func (h *TenantUserHandler) RemoveMember(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	err = h.tenantUserService.RemoveTenantMember(r.Context(), principal, tenantID, userID)
+	err = h.tenantUserService.RemoveTenantMember(r.Context(), tenantID, userID)
 	if err != nil {
 		switch {
 		case errors.Is(err, service.ErrMemberNotFound):
 			httpx.WriteProblem(w, http.StatusNotFound, "Member Not Found", "The user is not a member of this tenant.")
 		case errors.Is(err, service.ErrCannotRemoveLastAdmin):
 			httpx.WriteProblem(w, http.StatusConflict, "Last Tenant Admin", "Cannot remove or demote the last active tenant administrator.")
-		case errors.Is(err, service.ErrForbidden):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have permission to remove members from this tenant.")
 		default:
 			httpx.WriteProblem(w, http.StatusInternalServerError, "Internal Server Error", "An unexpected error occurred.")
 		}

@@ -141,7 +141,7 @@ func TestRoleHandler_CreateCustomTenantRole(t *testing.T) {
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
@@ -188,7 +188,7 @@ func TestRoleHandler_DeleteCustomTenantRole_ConflictWhenAssigned(t *testing.T) {
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
@@ -228,7 +228,7 @@ func TestRoleHandler_PlatformRole_SelfModificationForbidden(t *testing.T) {
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
-	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo, authzRepo)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
