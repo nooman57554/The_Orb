@@ -12,41 +12,30 @@ import (
 )
 
 var (
-	ErrInvalidRoleName               = errors.New("invalid role name: cannot be empty")
-	ErrPrivilegeEscalation           = errors.New("cannot grant platform permissions to tenant custom roles")
-	ErrInvalidPermissionScope        = errors.New("one or more permissions are invalid or not allowed for tenant scope")
-	ErrRoleNotFound                  = errors.New("role not found")
-	ErrCannotModifyOwnPlatformRole   = errors.New("cannot change or remove your own platform role")
-	ErrCannotRemoveLastPlatformAdmin = errors.New("cannot remove or demote the last active platform administrator")
-	ErrInvalidPlatformRole           = errors.New("role is not a valid platform role")
-	ErrRoleHasAssignments            = repository.ErrRoleHasAssignments
+	ErrInvalidRoleName     = errors.New("invalid role name: cannot be empty")
+	ErrPrivilegeEscalation = errors.New("cannot grant platform permissions to tenant custom roles")
+	ErrInvalidPermissionScope = errors.New("one or more permissions are invalid or not allowed for tenant scope")
+	ErrRoleNotFound        = errors.New("role not found")
+	ErrRoleHasAssignments  = repository.ErrRoleHasAssignments
 )
 
 // RoleService owns role definition lifecycle, custom role scope validation, and permission mappings.
 type RoleService struct {
-	roleRepo          repository.RoleRepository
-	permRepo          repository.PermissionRepository
-	roleAssignService *RoleAssignmentService
+	roleRepo repository.RoleRepository
+	permRepo repository.PermissionRepository
 }
 
 func NewRoleService(
 	roleRepo repository.RoleRepository,
 	permRepo repository.PermissionRepository,
-	roleAssignService ...*RoleAssignmentService,
 ) (*RoleService, error) {
 	if roleRepo == nil || permRepo == nil {
 		return nil, fmt.Errorf("role repository and permission repository are required")
 	}
 
-	var ras *RoleAssignmentService
-	if len(roleAssignService) > 0 {
-		ras = roleAssignService[0]
-	}
-
 	return &RoleService{
-		roleRepo:          roleRepo,
-		permRepo:          permRepo,
-		roleAssignService: ras,
+		roleRepo: roleRepo,
+		permRepo: permRepo,
 	}, nil
 }
 
@@ -198,42 +187,4 @@ func (s *RoleService) DeleteCustomTenantRole(
 
 func (s *RoleService) ListPermissions(ctx context.Context) ([]model.Permission, error) {
 	return s.permRepo.ListAll(ctx)
-}
-
-// Assignment delegation methods forwarding to RoleAssignmentService if injected
-func (s *RoleService) AssignPlatformRole(
-	ctx context.Context,
-	actorID uuid.UUID,
-	targetUserID uuid.UUID,
-	roleID uuid.UUID,
-) error {
-	if s.roleAssignService != nil {
-		return s.roleAssignService.AssignPlatformRole(ctx, actorID, targetUserID, roleID)
-	}
-	return errors.New("role assignment service not configured")
-}
-
-func (s *RoleService) RemovePlatformRole(
-	ctx context.Context,
-	actorID uuid.UUID,
-	targetUserID uuid.UUID,
-) error {
-	if s.roleAssignService != nil {
-		return s.roleAssignService.RemovePlatformRole(ctx, actorID, targetUserID)
-	}
-	return errors.New("role assignment service not configured")
-}
-
-func (s *RoleService) GetPlatformRole(ctx context.Context, targetUserID uuid.UUID) (*model.Role, error) {
-	if s.roleAssignService != nil {
-		return s.roleAssignService.GetPlatformRole(ctx, targetUserID)
-	}
-	return nil, errors.New("role assignment service not configured")
-}
-
-func (s *RoleService) ListUsersByRole(ctx context.Context, tenantID, roleID uuid.UUID) ([]model.TenantMemberRecord, error) {
-	if s.roleAssignService != nil {
-		return s.roleAssignService.ListUsersByRole(ctx, tenantID, roleID)
-	}
-	return nil, errors.New("role assignment service not configured")
 }

@@ -186,8 +186,6 @@ type Decision struct {
 // Engine evaluates authorization requests against the local authorization snapshot.
 type Engine interface {
 	Authorize(ctx context.Context, req AuthorizationRequest) (Decision, error)
-	SnapshotVersion() int64
-	SnapshotAge() time.Duration
 	IsReady() bool
 }
 
@@ -218,16 +216,6 @@ func NewLocalEngine(holder *SnapshotHolder, cfg ...EngineConfig) *LocalEngine {
 		holder: holder,
 		cfg:    config,
 	}
-}
-
-// SnapshotVersion returns the version of the currently loaded snapshot.
-func (e *LocalEngine) SnapshotVersion() int64 {
-	return e.holder.Version()
-}
-
-// SnapshotAge returns the duration since the current snapshot was generated.
-func (e *LocalEngine) SnapshotAge() time.Duration {
-	return e.holder.Age()
 }
 
 // IsReady returns whether a usable snapshot is currently loaded and fresh.

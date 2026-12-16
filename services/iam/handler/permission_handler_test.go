@@ -25,14 +25,6 @@ func (m *mockPermRepoForHandler) ListAll(ctx context.Context) ([]model.Permissio
 func (m *mockPermRepoForHandler) GetByIDs(ctx context.Context, ids []uuid.UUID) ([]model.Permission, error) {
 	return nil, nil
 }
-func (m *mockPermRepoForHandler) GetByName(ctx context.Context, name string) (*model.Permission, error) {
-	for _, p := range m.perms {
-		if p.Name == name {
-			return &p, nil
-		}
-	}
-	return nil, repository.ErrNotFound
-}
 
 type mockRoleRepoForPermHandler struct {
 	repository.RoleRepository

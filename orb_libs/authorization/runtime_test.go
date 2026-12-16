@@ -70,7 +70,7 @@ func (m *mockSnapshotSource) setFailSnapshot(fail bool) {
 	m.failSnapshot = fail
 }
 
-func TestRuntime_BootstrapAndValidation(t *testing.T) {
+func TestRuntime_SyncAndConfigValidation(t *testing.T) {
 	ctx := context.Background()
 
 	// 1. Nil source fails
@@ -78,36 +78,45 @@ func TestRuntime_BootstrapAndValidation(t *testing.T) {
 		t.Fatalf("expected ErrNilSnapshotSource, got %v", err)
 	}
 
-	// 2. Successful bootstrap
+	// 2. Invalid RuntimeConfig values must be rejected (not silently overwritten)
 	source := &mockSnapshotSource{version: 1}
+	if _, err := NewRuntime(source, RuntimeConfig{
+		PollInterval: 5 * time.Second,
+		RetryBackoff: 1 * time.Second,
+		MaxPolicyAge: 0,
+	}); !errors.Is(err, ErrInvalidRuntimeConfig) {
+		t.Fatalf("expected ErrInvalidRuntimeConfig for zero MaxPolicyAge, got %v", err)
+	}
+
+	// 3. Successful initial sync
 	rt, err := NewRuntime(source)
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
 	}
 
-	if err := rt.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap runtime: %v", err)
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync runtime: %v", err)
 	}
 
-	if !rt.IsReady() {
-		t.Fatalf("expected runtime ready after bootstrap")
+	if !rt.Holder().IsReady() {
+		t.Fatalf("expected holder ready after sync")
 	}
 	if rt.Holder().Version() != 1 {
 		t.Fatalf("expected version 1, got %d", rt.Holder().Version())
 	}
 
-	// 3. Failed bootstrap fails closed
+	// 4. Failed sync fails closed
 	failingSource := &mockSnapshotSource{failSnapshot: true}
 	failingRt, err := NewRuntime(failingSource)
 	if err != nil {
 		t.Fatalf("create failing runtime: %v", err)
 	}
 
-	if err := failingRt.Bootstrap(ctx); err == nil {
-		t.Fatalf("expected bootstrap error on failing source")
+	if err := failingRt.SyncOnce(ctx); err == nil {
+		t.Fatalf("expected sync error on failing source")
 	}
-	if failingRt.IsReady() {
-		t.Fatalf("expected failing runtime NOT ready")
+	if failingRt.Holder().IsReady() {
+		t.Fatalf("expected failing holder NOT ready")
 	}
 	if failingRt.Holder().LastRefreshError() == nil {
 		t.Fatalf("expected refresh error recorded")
@@ -123,14 +132,14 @@ func TestRuntime_StartPerformsInitialSync(t *testing.T) {
 		t.Fatalf("create runtime: %v", err)
 	}
 
-	// Start without calling Bootstrap must immediately sync and become ready
+	// Start must immediately sync and become ready
 	if err := rt.Start(ctx); err != nil {
 		t.Fatalf("start runtime: %v", err)
 	}
 	defer rt.Stop()
 
-	if !rt.IsReady() {
-		t.Fatalf("expected runtime ready immediately after Start")
+	if !rt.Holder().IsReady() {
+		t.Fatalf("expected holder ready immediately after Start")
 	}
 	if rt.Holder().Version() != 1 {
 		t.Fatalf("expected version 1, got %d", rt.Holder().Version())
@@ -164,8 +173,8 @@ func TestRuntime_StartTransientFailure_FailClosedAndRecover(t *testing.T) {
 	defer rt.Stop()
 
 	// Must fail closed (not ready) initially
-	if rt.IsReady() {
-		t.Fatalf("expected runtime NOT ready during initial failure")
+	if rt.Holder().IsReady() {
+		t.Fatalf("expected holder NOT ready during initial failure")
 	}
 
 	// Authorization requests must be denied while policy is unavailable
@@ -187,13 +196,13 @@ func TestRuntime_StartTransientFailure_FailClosedAndRecover(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if rt.IsReady() && rt.Holder().Version() == 1 {
+		if rt.Holder().IsReady() && rt.Holder().Version() == 1 {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
-	if !rt.IsReady() {
+	if !rt.Holder().IsReady() {
 		t.Fatalf("runtime failed to recover in background after source restored")
 	}
 
@@ -288,14 +297,14 @@ func TestRuntime_StalenessPolicyWithConfirmation(t *testing.T) {
 		t.Fatalf("create runtime: %v", err)
 	}
 
-	if err := rt.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap: %v", err)
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("sync: %v", err)
 	}
 
-	// Because Bootstrap recorded refresh success just now, the engine must NOT be stale,
+	// Because SyncOnce recorded refresh success just now, the engine must NOT be stale,
 	// even though the snapshot CreatedAt is 10 minutes old!
-	if !rt.IsReady() {
-		t.Fatalf("expected runtime to be ready because policy version was successfully confirmed")
+	if !rt.Engine().IsReady() {
+		t.Fatalf("expected engine to be ready because policy version was successfully confirmed")
 	}
 
 	adminPrincipal := &identity.Principal{
@@ -423,8 +432,8 @@ func TestRuntime_ConcurrentSyncSerialization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create runtime: %v", err)
 	}
-	if err := rt.Bootstrap(ctx); err != nil {
-		t.Fatalf("bootstrap: %v", err)
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial sync: %v", err)
 	}
 
 	var activeCalls int64
@@ -518,8 +527,8 @@ func TestRuntime_VersionRegression_ReloadsLowerVersionSnapshot(t *testing.T) {
 	if rt.Holder().Version() != 5 {
 		t.Fatalf("expected installed version 5 after regression reload, got %d", rt.Holder().Version())
 	}
-	if !rt.IsReady() {
-		t.Fatalf("expected runtime to remain ready after installing valid v5 snapshot")
+	if !rt.Holder().IsReady() {
+		t.Fatalf("expected holder to remain ready after installing valid v5 snapshot")
 	}
 	if source.getLoadCount() != 2 {
 		t.Fatalf("expected 2 snapshot loads (v10 + v5), got %d", source.getLoadCount())
@@ -594,8 +603,8 @@ func TestRuntime_FailedReloadPreservesLastKnownGoodSnapshot(t *testing.T) {
 	if err != nil || preservedSnap != goodSnap || preservedSnap.Version() != 10 {
 		t.Fatalf("expected v10 snapshot preserved after invalid snapshot rejection")
 	}
-	if !rt.IsReady() {
-		t.Fatalf("expected runtime to remain ready with preserved valid v10 snapshot")
+	if !rt.Holder().IsReady() {
+		t.Fatalf("expected holder to remain ready with preserved valid v10 snapshot")
 	}
 }
 

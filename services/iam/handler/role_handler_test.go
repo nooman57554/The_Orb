@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/nooman57554/The_Orb/orb_libs/authorization"
 	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/services/iam/handler"
 	"github.com/nooman57554/The_Orb/services/iam/model"
@@ -28,9 +27,6 @@ func (m *mockRoleRepoForHandler) GetByID(ctx context.Context, id uuid.UUID) (*mo
 		return nil, repository.ErrNotFound
 	}
 	return r, nil
-}
-func (m *mockRoleRepoForHandler) GetByNameAndScope(ctx context.Context, name, scope string, tenantID *uuid.UUID) (*model.Role, error) {
-	return nil, nil
 }
 func (m *mockRoleRepoForHandler) ListByTenant(ctx context.Context, tenantID uuid.UUID) ([]model.Role, error) {
 	var list []model.Role
@@ -64,16 +60,6 @@ func (m *mockRoleRepoForHandler) DeleteCustom(ctx context.Context, id, tenantID 
 	delete(m.roles, id)
 	return nil
 }
-func (m *mockRoleRepoForHandler) HasActiveAssignments(ctx context.Context, roleID uuid.UUID) (bool, error) {
-	return m.activeAssignments[roleID], nil
-}
-func (m *mockRoleRepoForHandler) GetRolePermissions(ctx context.Context, roleID uuid.UUID) ([]model.Permission, error) {
-	r, ok := m.roles[roleID]
-	if !ok {
-		return nil, repository.ErrNotFound
-	}
-	return r.Permissions, nil
-}
 
 type mockRoleAssignRepoForHandler struct {
 	members            map[uuid.UUID][]model.TenantMemberRecord
@@ -93,9 +79,6 @@ func (m *mockRoleAssignRepoForHandler) GetTenantRole(ctx context.Context, userID
 		return m.tenantRoles[userID][tenantID], nil
 	}
 	return nil, repository.ErrNotFound
-}
-func (m *mockRoleAssignRepoForHandler) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	return true, nil
 }
 func (m *mockRoleAssignRepoForHandler) CountActiveTenantAdmins(ctx context.Context, tenantID uuid.UUID) (int, error) {
 	if m.activeTenantAdmins != nil {
@@ -134,7 +117,6 @@ func (m *mockRoleAssignRepoForHandler) CountPlatformAdmins(ctx context.Context) 
 }
 
 func TestRoleHandler_CreateCustomTenantRole(t *testing.T) {
-	authzRepo := newMockAuthzRepository()
 	roleRepo := &mockRoleRepoForHandler{roles: make(map[uuid.UUID]*model.Role)}
 	permRepo := &mockPermRepoForHandler{}
 	roleAssignRepo := &mockRoleAssignRepoForHandler{members: make(map[uuid.UUID][]model.TenantMemberRecord)}
@@ -142,12 +124,11 @@ func TestRoleHandler_CreateCustomTenantRole(t *testing.T) {
 	tenantRepo := newMockTenantRepository()
 
 	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
-	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
+	roleService, _ := service.NewRoleService(roleRepo, permRepo)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
 	userID := uuid.New()
 	tenantID := uuid.New()
-	authzRepo.grantTenant(userID, tenantID, authorization.PermTenantRoleCreate)
 
 	body, _ := json.Marshal(map[string]any{
 		"name":        "SecurityAuditor",
@@ -167,7 +148,6 @@ func TestRoleHandler_CreateCustomTenantRole(t *testing.T) {
 }
 
 func TestRoleHandler_DeleteCustomTenantRole_ConflictWhenAssigned(t *testing.T) {
-	authzRepo := newMockAuthzRepository()
 	roleID := uuid.New()
 	tenantID := uuid.New()
 	roleRepo := &mockRoleRepoForHandler{
@@ -189,11 +169,10 @@ func TestRoleHandler_DeleteCustomTenantRole_ConflictWhenAssigned(t *testing.T) {
 	tenantRepo := newMockTenantRepository()
 
 	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
-	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
+	roleService, _ := service.NewRoleService(roleRepo, permRepo)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
 	userID := uuid.New()
-	authzRepo.grantTenant(userID, tenantID, authorization.PermTenantRoleDelete)
 
 	req := httptest.NewRequest(http.MethodDelete, "/v1/tenants/"+tenantID.String()+"/roles/"+roleID.String(), nil)
 	req.SetPathValue("tenantID", tenantID.String())
@@ -209,7 +188,6 @@ func TestRoleHandler_DeleteCustomTenantRole_ConflictWhenAssigned(t *testing.T) {
 }
 
 func TestRoleHandler_PlatformRole_SelfModificationForbidden(t *testing.T) {
-	authzRepo := newMockAuthzRepository()
 	roleID := uuid.New()
 	roleRepo := &mockRoleRepoForHandler{
 		roles: map[uuid.UUID]*model.Role{
@@ -229,12 +207,11 @@ func TestRoleHandler_PlatformRole_SelfModificationForbidden(t *testing.T) {
 	tenantRepo := newMockTenantRepository()
 
 	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
-	roleService, _ := service.NewRoleService(roleRepo, permRepo, roleAssignSvc)
+	roleService, _ := service.NewRoleService(roleRepo, permRepo)
 	h := handler.NewRoleHandler(roleService, roleAssignSvc)
 
 	adminID := uuid.New()
 	userRepo.Create(context.Background(), &model.User{ID: adminID, Status: "active"})
-	authzRepo.grantPlatform(adminID, authorization.PermPlatformRoleAssign)
 
 	body, _ := json.Marshal(map[string]any{
 		"role_id": roleID.String(),

@@ -2,11 +2,9 @@ package repository
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/nooman57554/The_Orb/orb_libs/dbconnector"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 )
@@ -85,30 +83,4 @@ func (r *PostgresPermissionRepository) GetByIDs(
 	}
 
 	return perms, nil
-}
-
-func (r *PostgresPermissionRepository) GetByName(
-	ctx context.Context,
-	name string,
-) (*model.Permission, error) {
-	if name == "" {
-		return nil, fmt.Errorf("permission: %w", ErrNotFound)
-	}
-
-	const query = `
-		SELECT id, name, scope, description, created_at
-		FROM permissions
-		WHERE name = $1
-	`
-
-	var p model.Permission
-	err := r.db.Pool().QueryRow(ctx, query, name).Scan(&p.ID, &p.Name, &p.Scope, &p.Description, &p.CreatedAt)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("permission: %w", ErrNotFound)
-		}
-		return nil, fmt.Errorf("get permission by name: %w", err)
-	}
-
-	return &p, nil
 }

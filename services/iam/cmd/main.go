@@ -90,7 +90,6 @@ func run() error {
 	roleService, err := service.NewRoleService(
 		roleRepo,
 		permRepo,
-		roleAssignService,
 	)
 	if err != nil {
 		return fmt.Errorf("initialize role service: %w", err)

@@ -2,101 +2,12 @@ package service_test
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 )
-
-// mockAuthorizationRepository implements repository.AuthorizationRepository
-type mockAuthorizationRepository struct {
-	platformPerms map[uuid.UUID]map[string]bool
-	tenantPerms   map[uuid.UUID]map[uuid.UUID]map[string]bool
-	tenantRoles   map[uuid.UUID]map[uuid.UUID]*model.Role
-	userActive    map[uuid.UUID]bool
-	forceError    bool
-}
-
-func newMockAuthorizationRepository() *mockAuthorizationRepository {
-	return &mockAuthorizationRepository{
-		platformPerms: make(map[uuid.UUID]map[string]bool),
-		tenantPerms:   make(map[uuid.UUID]map[uuid.UUID]map[string]bool),
-		tenantRoles:   make(map[uuid.UUID]map[uuid.UUID]*model.Role),
-		userActive:    make(map[uuid.UUID]bool),
-	}
-}
-
-func (m *mockAuthorizationRepository) grantPlatform(userID uuid.UUID, permission string) {
-	if m.platformPerms[userID] == nil {
-		m.platformPerms[userID] = make(map[string]bool)
-	}
-	m.platformPerms[userID][permission] = true
-}
-
-func (m *mockAuthorizationRepository) grantTenant(userID, tenantID uuid.UUID, permission string) {
-	if m.tenantPerms[userID] == nil {
-		m.tenantPerms[userID] = make(map[uuid.UUID]map[string]bool)
-	}
-	if m.tenantPerms[userID][tenantID] == nil {
-		m.tenantPerms[userID][tenantID] = make(map[string]bool)
-	}
-	m.tenantPerms[userID][tenantID][permission] = true
-}
-
-func (m *mockAuthorizationRepository) HasPlatformPermission(ctx context.Context, userID uuid.UUID, permission string) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused")
-	}
-	if m.platformPerms[userID] != nil && m.platformPerms[userID][permission] {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthorizationRepository) HasTenantPermission(ctx context.Context, userID, tenantID uuid.UUID, permission string) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused")
-	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil && m.tenantPerms[userID][tenantID][permission] {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthorizationRepository) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused")
-	}
-	if m.tenantRoles[userID] != nil && m.tenantRoles[userID][tenantID] != nil {
-		return true, nil
-	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthorizationRepository) GetTenantRole(ctx context.Context, userID, tenantID uuid.UUID) (*model.Role, error) {
-	if m.forceError {
-		return nil, errors.New("database connection refused")
-	}
-	if m.tenantRoles != nil && m.tenantRoles[userID] != nil && m.tenantRoles[userID][tenantID] != nil {
-		return m.tenantRoles[userID][tenantID], nil
-	}
-	return nil, repository.ErrNotFound
-}
-
-func (m *mockAuthorizationRepository) IsUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused")
-	}
-	if active, ok := m.userActive[userID]; ok {
-		return active, nil
-	}
-	return true, nil
-}
 
 // mockRoleAssignmentRepo implements repository.RoleAssignmentRepository
 type mockRoleAssignmentRepo struct {
@@ -157,14 +68,6 @@ func (m *mockRoleAssignmentRepo) GetTenantRole(ctx context.Context, userID, tena
 		}
 	}
 	return nil, repository.ErrNotFound
-}
-
-func (m *mockRoleAssignmentRepo) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	if m.tenantAssignments[userID] != nil {
-		_, ok := m.tenantAssignments[userID][tenantID]
-		return ok, nil
-	}
-	return false, nil
 }
 
 func (m *mockRoleAssignmentRepo) ListUsersByTenantRole(ctx context.Context, tenantID, roleID uuid.UUID) ([]model.TenantMemberRecord, error) {
@@ -248,22 +151,6 @@ func (m *mockRoleRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.
 	return &copy, nil
 }
 
-func (m *mockRoleRepository) GetByNameAndScope(ctx context.Context, name, scope string, tenantID *uuid.UUID) (*model.Role, error) {
-	for _, r := range m.roles {
-		if r.Name == name && r.Scope == scope {
-			if tenantID == nil && r.TenantID == nil {
-				copy := *r
-				return &copy, nil
-			}
-			if tenantID != nil && r.TenantID != nil && *tenantID == *r.TenantID {
-				copy := *r
-				return &copy, nil
-			}
-		}
-	}
-	return nil, repository.ErrNotFound
-}
-
 func (m *mockRoleRepository) ListByTenant(ctx context.Context, tenantID uuid.UUID) ([]model.Role, error) {
 	var list []model.Role
 	for _, r := range m.roles {
@@ -318,18 +205,6 @@ func (m *mockRoleRepository) DeleteCustom(ctx context.Context, id, tenantID uuid
 	}
 	delete(m.roles, id)
 	return nil
-}
-
-func (m *mockRoleRepository) HasActiveAssignments(ctx context.Context, roleID uuid.UUID) (bool, error) {
-	return m.activeAssignments[roleID], nil
-}
-
-func (m *mockRoleRepository) GetRolePermissions(ctx context.Context, roleID uuid.UUID) ([]model.Permission, error) {
-	r, ok := m.roles[roleID]
-	if !ok {
-		return nil, repository.ErrNotFound
-	}
-	return r.Permissions, nil
 }
 
 // mockUserRepository implements repository.UserRepository
@@ -484,13 +359,4 @@ func (m *mockPermissionRepository) GetByIDs(ctx context.Context, ids []uuid.UUID
 		}
 	}
 	return list, nil
-}
-
-func (m *mockPermissionRepository) GetByName(ctx context.Context, name string) (*model.Permission, error) {
-	for _, p := range m.permissions {
-		if p.Name == name {
-			return &p, nil
-		}
-	}
-	return nil, repository.ErrNotFound
 }

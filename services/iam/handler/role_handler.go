@@ -330,8 +330,6 @@ func (h *RoleHandler) AssignPlatformRole(w http.ResponseWriter, r *http.Request)
 			httpx.WriteProblem(w, http.StatusNotFound, "User Not Found", "The target user was not found.")
 		case errors.Is(err, service.ErrInactiveUser):
 			httpx.WriteProblem(w, http.StatusBadRequest, "Inactive User", "The target user is inactive.")
-		case errors.Is(err, service.ErrForbidden):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have permission to assign platform roles.")
 		default:
 			httpx.WriteProblem(w, http.StatusInternalServerError, "Internal Server Error", "An unexpected error occurred.")
 		}
@@ -363,8 +361,6 @@ func (h *RoleHandler) RemovePlatformRole(w http.ResponseWriter, r *http.Request)
 			httpx.WriteProblem(w, http.StatusConflict, "Last Platform Admin", "Cannot remove or demote the last active platform administrator.")
 		case errors.Is(err, repository.ErrNotFound):
 			httpx.WriteProblem(w, http.StatusNotFound, "Assignment Not Found", "The user does not have an active platform role assignment.")
-		case errors.Is(err, service.ErrForbidden):
-			httpx.WriteProblem(w, http.StatusForbidden, "Forbidden", "You do not have permission to manage platform roles.")
 		default:
 			httpx.WriteProblem(w, http.StatusInternalServerError, "Internal Server Error", "An unexpected error occurred.")
 		}

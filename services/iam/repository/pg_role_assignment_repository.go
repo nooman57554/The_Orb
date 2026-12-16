@@ -344,30 +344,6 @@ func (r *PostgresRoleAssignmentRepository) GetTenantRole(ctx context.Context, us
 	return &role, nil
 }
 
-func (r *PostgresRoleAssignmentRepository) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	if userID == uuid.Nil || tenantID == uuid.Nil {
-		return false, nil
-	}
-
-	const query = `
-		SELECT EXISTS (
-			SELECT 1
-			FROM role_assignments ra
-			JOIN users u ON u.id = ra.user_id
-			JOIN tenants t ON t.id = ra.tenant_id
-			WHERE ra.user_id = $1
-			  AND ra.tenant_id = $2
-			  AND u.status = 'active'
-			  AND t.status = 'active'
-		)
-	`
-	var belongs bool
-	if err := r.pool.QueryRow(ctx, query, userID, tenantID).Scan(&belongs); err != nil {
-		return false, fmt.Errorf("check user belongs to tenant: %w", err)
-	}
-	return belongs, nil
-}
-
 func (r *PostgresRoleAssignmentRepository) AssignPlatformRole(
 	ctx context.Context,
 	userID, roleID uuid.UUID,

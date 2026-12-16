@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/nooman57554/The_Orb/orb_libs/authorization"
 	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/services/iam/handler"
 	"github.com/nooman57554/The_Orb/services/iam/model"
@@ -79,7 +78,6 @@ func TestTenantUserHandler_ProvisionUser_Success(t *testing.T) {
 	tenantRepo := newMockTenantRepository()
 	roleRepo := &mockRoleRepoForHandler{roles: make(map[uuid.UUID]*model.Role)}
 	roleAssignRepo := &mockRoleAssignRepoForHandler{members: make(map[uuid.UUID][]model.TenantMemberRecord)}
-	authzRepo := newMockAuthzRepository()
 
 	tenantID := uuid.New()
 	tenantRepo.Create(context.Background(), &model.Tenant{ID: tenantID, Status: "active"})
@@ -95,8 +93,6 @@ func TestTenantUserHandler_ProvisionUser_Success(t *testing.T) {
 	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
 
 	callerID := uuid.New()
-	authzRepo.grantPlatform(callerID, authorization.PermPlatformRoleAssign)
-	authzRepo.grantTenant(callerID, tenantID, authorization.PermTenantUserCreate)
 
 	h := handler.NewTenantUserHandler(tenantUserService, roleAssignSvc)
 
@@ -125,7 +121,6 @@ func TestTenantUserHandler_DemoteLastAdmin_Conflict(t *testing.T) {
 	roleAssignRepo := &mockRoleAssignRepoForHandler{
 		members: make(map[uuid.UUID][]model.TenantMemberRecord),
 	}
-	authzRepo := newMockAuthzRepository()
 
 	tenantID := uuid.New()
 	tenantRepo.Create(context.Background(), &model.Tenant{ID: tenantID, Status: "active"})
@@ -156,12 +151,9 @@ func TestTenantUserHandler_DemoteLastAdmin_Conflict(t *testing.T) {
 		adminUserID: {tenantID: adminRole},
 	}
 	roleAssignRepo.activeTenantAdmins = map[uuid.UUID]int{tenantID: 1}
-	authzRepo.tenantRoles[adminUserID] = map[uuid.UUID]*model.Role{tenantID: adminRole}
 
 	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
-
-	authzRepo.grantTenant(adminUserID, tenantID, authorization.PermTenantUserAssignRole)
 
 	h := handler.NewTenantUserHandler(tenantUserService, roleAssignSvc)
 

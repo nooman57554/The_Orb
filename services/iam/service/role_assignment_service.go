@@ -10,6 +10,12 @@ import (
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 )
 
+var (
+	ErrCannotModifyOwnPlatformRole   = errors.New("cannot change or remove your own platform role")
+	ErrCannotRemoveLastPlatformAdmin = errors.New("cannot remove or demote the last active platform administrator")
+	ErrInvalidPlatformRole           = errors.New("role is not a valid platform role")
+)
+
 type AssignmentScope string
 
 const (

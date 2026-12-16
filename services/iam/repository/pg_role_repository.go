@@ -63,61 +63,7 @@ func (r *PostgresRoleRepository) GetByID(ctx context.Context, id uuid.UUID) (*mo
 		return nil, fmt.Errorf("get role by id: %w", err)
 	}
 
-	perms, err := r.GetRolePermissions(ctx, role.ID)
-	if err != nil {
-		return nil, fmt.Errorf("get role permissions: %w", err)
-	}
-	role.Permissions = perms
-
-	return &role, nil
-}
-
-func (r *PostgresRoleRepository) GetByNameAndScope(
-	ctx context.Context,
-	name, scope string,
-	tenantID *uuid.UUID,
-) (*model.Role, error) {
-	if name == "" || scope == "" {
-		return nil, fmt.Errorf("role: %w", ErrNotFound)
-	}
-
-	var query string
-	var args []any
-
-	if tenantID != nil && *tenantID != uuid.Nil {
-		query = `
-			SELECT id, name, scope, tenant_id, description, created_at, updated_at
-			FROM roles
-			WHERE name = $1 AND scope = $2 AND tenant_id = $3
-		`
-		args = []any{name, scope, *tenantID}
-	} else {
-		query = `
-			SELECT id, name, scope, tenant_id, description, created_at, updated_at
-			FROM roles
-			WHERE name = $1 AND scope = $2 AND tenant_id IS NULL
-		`
-		args = []any{name, scope}
-	}
-
-	var role model.Role
-	err := r.pool.QueryRow(ctx, query, args...).Scan(
-		&role.ID,
-		&role.Name,
-		&role.Scope,
-		&role.TenantID,
-		&role.Description,
-		&role.CreatedAt,
-		&role.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, fmt.Errorf("role: %w", ErrNotFound)
-		}
-		return nil, fmt.Errorf("get role by name and scope: %w", err)
-	}
-
-	perms, err := r.GetRolePermissions(ctx, role.ID)
+	perms, err := r.getRolePermissions(ctx, role.ID)
 	if err != nil {
 		return nil, fmt.Errorf("get role permissions: %w", err)
 	}
@@ -524,28 +470,7 @@ func (r *PostgresRoleRepository) DeleteCustom(
 	return nil
 }
 
-func (r *PostgresRoleRepository) HasActiveAssignments(
-	ctx context.Context,
-	roleID uuid.UUID,
-) (bool, error) {
-	if roleID == uuid.Nil {
-		return false, nil
-	}
-
-	const query = `
-		SELECT EXISTS (
-			SELECT 1 FROM role_assignments WHERE role_id = $1
-		)
-	`
-	var exists bool
-	if err := r.pool.QueryRow(ctx, query, roleID).Scan(&exists); err != nil {
-		return false, fmt.Errorf("check active assignments: %w", err)
-	}
-
-	return exists, nil
-}
-
-func (r *PostgresRoleRepository) GetRolePermissions(
+func (r *PostgresRoleRepository) getRolePermissions(
 	ctx context.Context,
 	roleID uuid.UUID,
 ) ([]model.Permission, error) {

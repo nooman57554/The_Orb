@@ -18,7 +18,6 @@ type RoleAssignmentRepository interface {
 	AssignTenantRole(ctx context.Context, userID, tenantID, roleID uuid.UUID) error
 	RemoveTenantRole(ctx context.Context, userID, tenantID uuid.UUID) error
 	GetTenantRole(ctx context.Context, userID, tenantID uuid.UUID) (*model.Role, error)
-	UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error)
 	ListUsersByTenantRole(ctx context.Context, tenantID, roleID uuid.UUID) ([]model.TenantMemberRecord, error)
 	CountActiveTenantAdmins(ctx context.Context, tenantID uuid.UUID) (int, error)
 

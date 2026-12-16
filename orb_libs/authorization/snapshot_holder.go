@@ -361,33 +361,6 @@ func (s *PolicySnapshot) GetPermission(name string) (PermissionDefinition, bool)
 	return p, ok
 }
 
-// UsersCount returns the number of users tracked in the snapshot.
-func (s *PolicySnapshot) UsersCount() int {
-	if s == nil {
-		return 0
-	}
-	return len(s.users)
-}
-
-// TenantsCount returns the number of tenants tracked in the snapshot.
-func (s *PolicySnapshot) TenantsCount() int {
-	if s == nil {
-		return 0
-	}
-	return len(s.tenants)
-}
-
-// SnapshotStatus provides diagnostic and health observability for the authorization snapshot.
-type SnapshotStatus struct {
-	Version               int64         `json:"version"`
-	CreatedAt             time.Time     `json:"created_at"`
-	Age                   time.Duration `json:"age"`
-	LastSuccessfulRefresh time.Time     `json:"last_successful_refresh"`
-	LastRefreshError      string        `json:"last_refresh_error,omitempty"`
-	IsReady               bool          `json:"is_ready"`
-	IsStale               bool          `json:"is_stale"`
-}
-
 // SnapshotHolder provides thread-safe access and atomic updates for a PolicySnapshot.
 type SnapshotHolder struct {
 	mu                    sync.RWMutex
@@ -500,34 +473,4 @@ func (h *SnapshotHolder) LastRefreshError() error {
 	defer h.mu.RUnlock()
 
 	return h.lastRefreshError
-}
-
-// Status returns a health and freshness summary of the SnapshotHolder.
-func (h *SnapshotHolder) Status(maxPolicyAge ...time.Duration) SnapshotStatus {
-	h.mu.RLock()
-	defer h.mu.RUnlock()
-
-	status := SnapshotStatus{
-		LastSuccessfulRefresh: h.lastSuccessfulRefresh,
-		IsReady:               h.snapshot != nil,
-	}
-
-	if h.lastRefreshError != nil {
-		status.LastRefreshError = h.lastRefreshError.Error()
-	}
-
-	if h.snapshot != nil {
-		status.Version = h.snapshot.Version()
-		status.CreatedAt = h.snapshot.CreatedAt()
-		status.Age = time.Since(h.snapshot.CreatedAt())
-		if len(maxPolicyAge) > 0 && maxPolicyAge[0] > 0 {
-			lastConfirmed := h.lastSuccessfulRefresh
-			if lastConfirmed.IsZero() {
-				lastConfirmed = h.snapshot.CreatedAt()
-			}
-			status.IsStale = time.Since(lastConfirmed) > maxPolicyAge[0]
-		}
-	}
-
-	return status
 }

@@ -160,8 +160,6 @@ func (m *mockSessionChecker) IsActive(ctx context.Context, sessionID uuid.UUID) 
 type mockAuthzRepository struct {
 	platformPerms map[uuid.UUID]map[string]bool
 	tenantPerms   map[uuid.UUID]map[uuid.UUID]map[string]bool
-	tenantRoles   map[uuid.UUID]map[uuid.UUID]*model.Role
-	activeAdmins  map[uuid.UUID]int
 	forceError    bool
 }
 
@@ -169,8 +167,6 @@ func newMockAuthzRepository() *mockAuthzRepository {
 	return &mockAuthzRepository{
 		platformPerms: make(map[uuid.UUID]map[string]bool),
 		tenantPerms:   make(map[uuid.UUID]map[uuid.UUID]map[string]bool),
-		tenantRoles:   make(map[uuid.UUID]map[uuid.UUID]*model.Role),
-		activeAdmins:  make(map[uuid.UUID]int),
 	}
 }
 
@@ -191,71 +187,7 @@ func (m *mockAuthzRepository) grantTenant(userID, tenantID uuid.UUID, permission
 	m.tenantPerms[userID][tenantID][permission] = true
 }
 
-func (m *mockAuthzRepository) HasPlatformPermission(ctx context.Context, userID uuid.UUID, permission string) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
-	}
-	if m.platformPerms[userID] != nil && m.platformPerms[userID][permission] {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthzRepository) HasTenantPermission(ctx context.Context, userID, tenantID uuid.UUID, permission string) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
-	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil && m.tenantPerms[userID][tenantID][permission] {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthzRepository) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
-	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthzRepository) GetTenantRole(ctx context.Context, userID, tenantID uuid.UUID) (*model.Role, error) {
-	if m.forceError {
-		return nil, errors.New("database connection refused: i/o timeout")
-	}
-	if m.tenantRoles != nil && m.tenantRoles[userID] != nil && m.tenantRoles[userID][tenantID] != nil {
-		return m.tenantRoles[userID][tenantID], nil
-	}
-	return &model.Role{
-		Name:  "TENANT_ADMIN_RW",
-		Scope: model.RoleScopeSystemTenant,
-	}, nil
-}
-
-func (m *mockAuthzRepository) CountActiveTenantAdmins(ctx context.Context, tenantID uuid.UUID) (int, error) {
-	if m.forceError {
-		return 0, errors.New("database connection refused: i/o timeout")
-	}
-	if m.activeAdmins != nil {
-		if count, ok := m.activeAdmins[tenantID]; ok {
-			return count, nil
-		}
-	}
-	return 1, nil
-}
-
-func (m *mockAuthzRepository) IsUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
-	}
-	return true, nil
-}
-
-func (m *mockAuthzRepository) SnapshotVersion() int64     { return 1 }
-func (m *mockAuthzRepository) SnapshotAge() time.Duration { return 0 }
-func (m *mockAuthzRepository) IsReady() bool              { return true }
+func (m *mockAuthzRepository) IsReady() bool { return true }
 
 func (m *mockAuthzRepository) Authorize(ctx context.Context, req authorization.AuthorizationRequest) (authorization.Decision, error) {
 	if m.forceError {

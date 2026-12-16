@@ -23,11 +23,6 @@ func NewAuthorizer(engine Engine) (*Authorizer, error) {
 	return &Authorizer{engine: engine}, nil
 }
 
-// Engine returns the underlying authorization engine.
-func (a *Authorizer) Engine() Engine {
-	return a.engine
-}
-
 // Require protects an http.HandlerFunc with the specified canonical permission and optional resolvers.
 // Resolvers may implement TenantResolver (e.g. RouteParam("tenantID")) and/or ResourceResolver (e.g. ResourceRouteParam("user", "id")).
 // If no TenantResolver is supplied for a tenant-scoped permission, FromContext() is used as fallback.
@@ -187,13 +182,5 @@ func (a *Authorizer) Require(permission string, resolvers ...any) func(http.Hand
 			// Authorized: proceed to next handler
 			next(w, r)
 		}
-	}
-}
-
-// RequireHandler wraps a standard http.Handler with the common authorization policy.
-func (a *Authorizer) RequireHandler(permission string, resolvers ...any) func(http.Handler) http.Handler {
-	wrapper := a.Require(permission, resolvers...)
-	return func(next http.Handler) http.Handler {
-		return http.HandlerFunc(wrapper(next.ServeHTTP))
 	}
 }

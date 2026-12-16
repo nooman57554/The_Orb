@@ -28,9 +28,9 @@ type RuntimeConfig struct {
 // DefaultRuntimeConfig returns production-ready defaults with explicit non-zero staleness enforcement.
 func DefaultRuntimeConfig() RuntimeConfig {
 	return RuntimeConfig{
-		PollInterval: 5 * time.Second,
+		PollInterval: 30 * time.Second,
 		RetryBackoff: 1 * time.Second,
-		MaxPolicyAge: 30 * time.Minute,
+		MaxPolicyAge: 24 * time.Hour,
 	}
 }
 
@@ -74,15 +74,7 @@ func NewRuntime(source SnapshotSource, cfg ...RuntimeConfig) (*Runtime, error) {
 
 	config := DefaultRuntimeConfig()
 	if len(cfg) > 0 {
-		if cfg[0].PollInterval > 0 {
-			config.PollInterval = cfg[0].PollInterval
-		}
-		if cfg[0].RetryBackoff > 0 {
-			config.RetryBackoff = cfg[0].RetryBackoff
-		}
-		if cfg[0].MaxPolicyAge > 0 {
-			config.MaxPolicyAge = cfg[0].MaxPolicyAge
-		}
+		config = cfg[0]
 	}
 
 	if err := config.Validate(); err != nil {
@@ -108,28 +100,6 @@ func NewRuntime(source SnapshotSource, cfg ...RuntimeConfig) (*Runtime, error) {
 	}, nil
 }
 
-// Bootstrap synchronously loads the initial snapshot from the source before the service begins
-// serving requests. If loading fails, it fails closed and records the refresh failure.
-func (r *Runtime) Bootstrap(ctx context.Context) error {
-	r.syncMu.Lock()
-	defer r.syncMu.Unlock()
-
-	now := time.Now().UTC()
-	snapshot, err := r.source.LoadSnapshot(ctx)
-	if err != nil {
-		r.holder.RecordRefreshFailure(err, now)
-		return fmt.Errorf("bootstrap policy snapshot failed: %w", err)
-	}
-
-	if err := r.holder.Set(snapshot); err != nil {
-		r.holder.RecordRefreshFailure(err, now)
-		return fmt.Errorf("install initial policy snapshot failed: %w", err)
-	}
-
-	r.holder.RecordRefreshSuccess(now)
-	return nil
-}
-
 // Start begins background synchronization and performs an immediate synchronization attempt.
 // If the initial snapshot cannot be loaded due to a transient source failure, Start succeeds,
 // keeping the runtime active in a fail-closed (not ready) state while retrying with bounded backoff.
@@ -144,9 +114,6 @@ func (r *Runtime) Start(ctx context.Context) error {
 	}
 	if r.started {
 		return ErrRuntimeAlreadyStarted
-	}
-	if err := r.cfg.Validate(); err != nil {
-		return err
 	}
 
 	workerCtx, cancel := context.WithCancel(ctx)
@@ -234,16 +201,6 @@ func (r *Runtime) Authorizer() *Authorizer {
 // Holder returns the underlying SnapshotHolder.
 func (r *Runtime) Holder() *SnapshotHolder {
 	return r.holder
-}
-
-// Status returns current diagnostics, freshness, and health metrics for the policy snapshot.
-func (r *Runtime) Status() SnapshotStatus {
-	return r.holder.Status(r.cfg.MaxPolicyAge)
-}
-
-// IsReady returns true if a usable, fresh snapshot is currently loaded.
-func (r *Runtime) IsReady() bool {
-	return r.engine.IsReady()
 }
 
 func (r *Runtime) worker(ctx context.Context, done chan struct{}) {
