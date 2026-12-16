@@ -10,8 +10,7 @@ import (
 )
 
 var (
-	ErrOlderSnapshotVersion = errors.New("cannot apply older or equal snapshot version")
-	ErrInvalidSnapshot      = errors.New("invalid authorization snapshot")
+	ErrInvalidSnapshot = errors.New("invalid authorization snapshot")
 )
 
 // RoleScope defines the scope category of a role in the IAM model.
@@ -259,13 +258,17 @@ func (s *PolicySnapshot) Validate() error {
 	if s == nil {
 		return fmt.Errorf("%w: snapshot is nil", ErrInvalidSnapshot)
 	}
-	if s.version <= 0 {
-		return fmt.Errorf("%w: version must be greater than 0, got %d", ErrInvalidSnapshot, s.version)
+	data := SnapshotData{
+		Version:             s.version,
+		CreatedAt:           s.createdAt,
+		Users:               s.users,
+		Tenants:             s.tenants,
+		PlatformAssignments: s.platformAssignments,
+		TenantAssignments:   s.tenantAssignments,
+		Roles:               s.roles,
+		Permissions:         s.permissions,
 	}
-	if s.createdAt.IsZero() {
-		return fmt.Errorf("%w: creation timestamp cannot be zero", ErrInvalidSnapshot)
-	}
-	return nil
+	return validateSnapshotData(&data)
 }
 
 // Version returns the snapshot version.
@@ -385,7 +388,7 @@ type SnapshotStatus struct {
 	IsStale               bool          `json:"is_stale"`
 }
 
-// SnapshotHolder provides thread-safe access and atomic monotonic updates for a PolicySnapshot.
+// SnapshotHolder provides thread-safe access and atomic updates for a PolicySnapshot.
 type SnapshotHolder struct {
 	mu                    sync.RWMutex
 	snapshot              *PolicySnapshot
@@ -410,7 +413,8 @@ func (h *SnapshotHolder) Get() (*PolicySnapshot, error) {
 	return h.snapshot, nil
 }
 
-// Set atomically replaces the snapshot, ensuring version monotonicity and invariant validation.
+// Set atomically replaces the snapshot after validating structural invariants.
+// Valid snapshots with lower versions are accepted to support database restore or rollback recovery.
 func (h *SnapshotHolder) Set(newSnapshot *PolicySnapshot) error {
 	if newSnapshot == nil {
 		return fmt.Errorf("%w: snapshot is nil", ErrInvalidSnapshot)
@@ -421,11 +425,6 @@ func (h *SnapshotHolder) Set(newSnapshot *PolicySnapshot) error {
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-
-	if h.snapshot != nil && newSnapshot.Version() <= h.snapshot.Version() {
-		return fmt.Errorf("%w: current version %d >= incoming version %d",
-			ErrOlderSnapshotVersion, h.snapshot.Version(), newSnapshot.Version())
-	}
 
 	h.snapshot = newSnapshot
 	// Initialize confirmation timestamp with snapshot creation time if newer, or current time

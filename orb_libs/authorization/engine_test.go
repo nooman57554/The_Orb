@@ -444,14 +444,15 @@ func TestSnapshotHolder_ImmutabilityAndValidation(t *testing.T) {
 	snap := makeTestSnapshot(1, time.Now())
 
 	// Verify deep copy / immutability
-	role, ok := snap.GetRole("01a00000-0000-7000-8000-0000000100")
-	if ok {
-		// Modifying the returned role permissions slice must not alter snapshot
-		role.Permissions[0] = "MODIFIED"
-		role2, _ := snap.GetRole("01a00000-0000-7000-8000-0000000100")
-		if role2.Permissions[0] == "MODIFIED" {
-			t.Fatal("mutation of returned role permissions altered active snapshot!")
-		}
+	role, ok := snap.GetRole("01a00000-0000-7000-8000-000000000100")
+	if !ok {
+		t.Fatal("expected test role to exist in snapshot")
+	}
+	// Modifying the returned role permissions slice must not alter snapshot
+	role.Permissions[0] = "MODIFIED"
+	role2, _ := snap.GetRole("01a00000-0000-7000-8000-000000000100")
+	if role2.Permissions[0] == "MODIFIED" {
+		t.Fatal("mutation of returned role permissions altered active snapshot!")
 	}
 
 	// Incomplete snapshot validation checks

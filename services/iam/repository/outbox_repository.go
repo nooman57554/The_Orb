@@ -13,6 +13,8 @@ import (
 
 // Authorization event type constants for transactional outbox.
 const (
+	EventUserCreated            = "user.created"
+	EventTenantCreated          = "tenant.created"
 	EventRoleCreated            = "role.created"
 	EventRoleUpdated            = "role.updated"
 	EventRoleDeleted            = "role.deleted"
@@ -47,11 +49,11 @@ type OutboxRepository interface {
 
 // PostgresOutboxRepository implements OutboxRepository for PostgreSQL.
 type PostgresOutboxRepository struct {
-	db *dbconnector.DBConnector
+	pool dbPool
 }
 
 func NewPostgresOutboxRepository(db *dbconnector.DBConnector) *PostgresOutboxRepository {
-	return &PostgresOutboxRepository{db: db}
+	return &PostgresOutboxRepository{pool: resolvePool(db)}
 }
 
 // WriteEvent writes an outbox record within the provided transaction and allocates a monotonic version.
@@ -111,7 +113,7 @@ func (r *PostgresOutboxRepository) ListUnprocessed(ctx context.Context, limit in
 		ORDER BY version ASC
 		LIMIT $1
 	`
-	rows, err := r.db.Pool().Query(ctx, query, limit)
+	rows, err := r.pool.Query(ctx, query, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list unprocessed outbox events: %w", err)
 	}
@@ -153,7 +155,7 @@ func (r *PostgresOutboxRepository) MarkProcessed(ctx context.Context, ids []uuid
 		SET processed_at = NOW()
 		WHERE id = ANY($1)
 	`
-	_, err := r.db.Pool().Exec(ctx, query, ids)
+	_, err := r.pool.Exec(ctx, query, ids)
 	if err != nil {
 		return fmt.Errorf("mark outbox processed: %w", err)
 	}
@@ -163,7 +165,7 @@ func (r *PostgresOutboxRepository) MarkProcessed(ctx context.Context, ids []uuid
 // GetLatestVersion returns the current authoritative policy version.
 func (r *PostgresOutboxRepository) GetLatestVersion(ctx context.Context) (int64, error) {
 	var version int64
-	err := r.db.Pool().QueryRow(ctx, "SELECT version FROM authz_policy_version WHERE id = 1").Scan(&version)
+	err := r.pool.QueryRow(ctx, "SELECT version FROM authz_policy_version WHERE id = 1").Scan(&version)
 	if err != nil {
 		return 1, fmt.Errorf("get latest policy version: %w", err)
 	}

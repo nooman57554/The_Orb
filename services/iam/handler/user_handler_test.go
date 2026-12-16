@@ -82,19 +82,6 @@ func (m *mockUserRepository) GetByEmail(ctx context.Context, email string) (*mod
 	return u, nil
 }
 
-func (m *mockUserRepository) Update(ctx context.Context, user *model.User) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, ok := m.usersByID[user.ID]; !ok {
-		return repository.ErrNotFound
-	}
-	user.UpdatedAt = time.Now()
-	m.usersByID[user.ID] = user
-	m.usersByEmail[user.Email] = user
-	return nil
-}
-
 func (m *mockUserRepository) CreateWithTenantRole(ctx context.Context, user *model.User, tenantID, roleID uuid.UUID) error {
 	return m.Create(ctx, user)
 }
@@ -874,8 +861,7 @@ func TestRegression_ProtectedEndpoint_RejectsInactiveOrSuspendedUser(t *testing.
 	}
 
 	// 2. Suspend user: previously valid token must immediately be rejected
-	user.Status = "suspended"
-	_ = f.userRepo.Update(context.Background(), user)
+	_ = f.userRepo.SetStatus(context.Background(), user.ID, "suspended")
 	{
 		req := httptest.NewRequest(http.MethodGet, "/v1/users/"+user.ID.String(), nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -887,8 +873,7 @@ func TestRegression_ProtectedEndpoint_RejectsInactiveOrSuspendedUser(t *testing.
 	}
 
 	// 3. Deactivate user: previously valid token must also be rejected
-	user.Status = "deactivated"
-	_ = f.userRepo.Update(context.Background(), user)
+	_ = f.userRepo.SetStatus(context.Background(), user.ID, "deactivated")
 	{
 		req := httptest.NewRequest(http.MethodGet, "/v1/users/"+user.ID.String(), nil)
 		req.Header.Set("Authorization", "Bearer "+token)

@@ -390,9 +390,7 @@ func TestAuthHandler_Login_TimingAndEnumerationDefense(t *testing.T) {
 
 	// 4. Inactive user -> 401
 	{
-		user, _ := f.userRepo.GetByID(context.Background(), createdUser.ID)
-		user.Status = "suspended"
-		_ = f.userRepo.Update(context.Background(), user)
+		_ = f.userRepo.SetStatus(context.Background(), createdUser.ID, "suspended")
 
 		body, _ := json.Marshal(map[string]string{
 			"email":    "existing@example.com",

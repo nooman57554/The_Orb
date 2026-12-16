@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/nooman57554/The_Orb/orb_libs/authorization"
 	"github.com/nooman57554/The_Orb/services/iam/model"
 	"github.com/nooman57554/The_Orb/services/iam/repository"
 	"github.com/nooman57554/The_Orb/services/iam/service"
@@ -121,10 +120,8 @@ func TestRoleService_PlatformAdmin_CannotChangeOwnRole(t *testing.T) {
 	roleRepo := newMockRoleRepository()
 	permRepo := newMockPermissionRepository()
 	roleAssignRepo := newMockRoleAssignmentRepo()
-	authzRepo := newMockAuthorizationRepository()
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
-
 	roleAssignSvc, err := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
 	if err != nil {
 		t.Fatalf("failed to create role assignment service: %v", err)
@@ -136,7 +133,6 @@ func TestRoleService_PlatformAdmin_CannotChangeOwnRole(t *testing.T) {
 	}
 
 	adminID := uuid.New()
-	authzRepo.grantPlatform(adminID, authorization.PermPlatformRoleAssign)
 
 	roleID := uuid.New()
 	roleRepo.roles[roleID] = &model.Role{
@@ -163,7 +159,6 @@ func TestRoleService_PlatformAdmin_CanChangeOtherPlatformAdminRole(t *testing.T)
 	permRepo := newMockPermissionRepository()
 	roleAssignRepo := newMockRoleAssignmentRepo()
 	roleAssignRepo.platformAdminCount = 2 // 2 admins so demotion/change is safe
-	authzRepo := newMockAuthorizationRepository()
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
@@ -179,7 +174,6 @@ func TestRoleService_PlatformAdmin_CanChangeOtherPlatformAdminRole(t *testing.T)
 
 	adminA := uuid.New()
 	adminB := uuid.New()
-	authzRepo.grantPlatform(adminA, authorization.PermPlatformRoleAssign)
 	userRepo.users[adminB] = &model.User{ID: adminB, Status: "active"}
 
 	platformRoleID := uuid.New()
@@ -201,7 +195,6 @@ func TestRoleService_PlatformAdmin_LastPlatformAdminProtection(t *testing.T) {
 	permRepo := newMockPermissionRepository()
 	roleAssignRepo := newMockRoleAssignmentRepo()
 	roleAssignRepo.platformAdminCount = 1 // only 1 admin left
-	authzRepo := newMockAuthorizationRepository()
 	userRepo := newMockUserRepository()
 	tenantRepo := newMockTenantRepository()
 
@@ -217,7 +210,6 @@ func TestRoleService_PlatformAdmin_LastPlatformAdminProtection(t *testing.T) {
 
 	adminA := uuid.New()
 	adminB := uuid.New()
-	authzRepo.grantPlatform(adminA, authorization.PermPlatformRoleAssign)
 	userRepo.users[adminB] = &model.User{ID: adminB, Status: "active"}
 
 	adminRoleID := uuid.New()

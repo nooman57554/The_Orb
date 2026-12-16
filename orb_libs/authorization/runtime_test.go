@@ -16,6 +16,7 @@ import (
 type mockSnapshotSource struct {
 	mu           sync.Mutex
 	version      int64
+	loadCount    int64
 	snapshotFunc func(v int64) *PolicySnapshot
 	failVersion  bool
 	failSnapshot bool
@@ -35,6 +36,7 @@ func (m *mockSnapshotSource) LoadSnapshot(ctx context.Context) (*PolicySnapshot,
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	m.loadCount++
 	if m.failSnapshot {
 		return nil, errors.New("database query error")
 	}
@@ -42,6 +44,12 @@ func (m *mockSnapshotSource) LoadSnapshot(ctx context.Context) (*PolicySnapshot,
 		return m.snapshotFunc(m.version), nil
 	}
 	return makeTestSnapshot(m.version, time.Now()), nil
+}
+
+func (m *mockSnapshotSource) getLoadCount() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.loadCount
 }
 
 func (m *mockSnapshotSource) setVersion(v int64) {
@@ -448,5 +456,189 @@ func TestRuntime_ConcurrentSyncSerialization(t *testing.T) {
 
 	if atomic.LoadInt64(&maxConcurrent) > 1 {
 		t.Errorf("expected max concurrent snapshot loads to be 1, got %d", maxConcurrent)
+	}
+}
+
+func TestRuntime_VersionRegression_ReloadsLowerVersionSnapshot(t *testing.T) {
+	ctx := context.Background()
+
+	// Start with DB at version 10 where userPlatformAdmin is active and allowed.
+	source := &mockSnapshotSource{version: 10}
+	rt, err := NewRuntime(source)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if rt.Holder().Version() != 10 {
+		t.Fatalf("expected installed version 10, got %d", rt.Holder().Version())
+	}
+
+	// Simulate DB restore/rollback to version 5 where tenantMemberA is inactive in v5.
+	source.setVersion(5)
+	source.snapshotFunc = func(v int64) *PolicySnapshot {
+		snap, err := NewPolicySnapshot(SnapshotData{
+			Version:   v,
+			CreatedAt: time.Now().UTC(),
+			Users: map[string]UserPolicy{
+				"01a00000-0000-7000-8000-000000000010": {Active: true},
+				"01a00000-0000-7000-8000-000000000030": {Active: false},
+			},
+			Tenants: map[string]TenantPolicy{
+				"01a00000-0000-7000-8000-000000000001": {Active: true},
+			},
+			PlatformAssignments: map[string]string{
+				"01a00000-0000-7000-8000-000000000010": "01a00000-0000-7000-8000-000000000100",
+			},
+			TenantAssignments: map[string]map[string]string{},
+			Roles: map[string]RolePolicy{
+				"01a00000-0000-7000-8000-000000000100": {
+					ID:          "01a00000-0000-7000-8000-000000000100",
+					Name:        "PLATFORM_ADMIN",
+					Scope:       RoleScopePlatform,
+					Permissions: []string{PermPlatformTenantList},
+				},
+			},
+			Permissions: map[string]PermissionDefinition{
+				PermPlatformTenantList: {Name: PermPlatformTenantList, Scope: ScopePlatform},
+			},
+		})
+		if err != nil {
+			t.Fatalf("build v5 snapshot: %v", err)
+		}
+		return snap
+	}
+
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("expected version regression sync to succeed, got: %v", err)
+	}
+
+	if rt.Holder().Version() != 5 {
+		t.Fatalf("expected installed version 5 after regression reload, got %d", rt.Holder().Version())
+	}
+	if !rt.IsReady() {
+		t.Fatalf("expected runtime to remain ready after installing valid v5 snapshot")
+	}
+	if source.getLoadCount() != 2 {
+		t.Fatalf("expected 2 snapshot loads (v10 + v5), got %d", source.getLoadCount())
+	}
+
+	// Engine must now evaluate against the installed v5 snapshot.
+	memberPrincipal := &identity.Principal{
+		UserID:    uuid.MustParse("01a00000-0000-7000-8000-000000000030"),
+		SessionID: uuid.New(),
+		TokenID:   uuid.New(),
+	}
+	d, err := rt.Engine().Authorize(ctx, AuthorizationRequest{
+		Principal:  memberPrincipal,
+		Permission: PermTenantRead,
+		TenantID:   "01a00000-0000-7000-8000-000000000001",
+	})
+	if err != nil || d.Allowed || d.Reason != ReasonUserInactive || d.PolicyVersion != 5 {
+		t.Fatalf("expected decision against v5 policy with ReasonUserInactive, got %+v (err=%v)", d, err)
+	}
+}
+
+func TestRuntime_FailedReloadPreservesLastKnownGoodSnapshot(t *testing.T) {
+	ctx := context.Background()
+	source := &mockSnapshotSource{version: 10}
+
+	rt, err := NewRuntime(source)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+
+	goodSnap, err := rt.Holder().Get()
+	if err != nil {
+		t.Fatalf("get installed snapshot: %v", err)
+	}
+	confirmedBefore := rt.Holder().LastSuccessfulRefresh()
+
+	// Case 1: DB version changes to 5, but LoadSnapshot fails with source error
+	source.setVersion(5)
+	source.setFailSnapshot(true)
+
+	time.Sleep(5 * time.Millisecond)
+	if err := rt.SyncOnce(ctx); err == nil {
+		t.Fatalf("expected sync error when LoadSnapshot fails")
+	}
+
+	preservedSnap, err := rt.Holder().Get()
+	if err != nil || preservedSnap != goodSnap || preservedSnap.Version() != 10 {
+		t.Fatalf("expected previously installed v10 snapshot to be preserved untouched")
+	}
+	if !rt.Holder().LastSuccessfulRefresh().Equal(confirmedBefore) {
+		t.Fatalf("failed reload must not advance LastSuccessfulRefresh")
+	}
+	if rt.Holder().LastRefreshError() == nil {
+		t.Fatalf("expected refresh error recorded")
+	}
+
+	// Case 2: LoadSnapshot returns an invalid snapshot (fails structural validation in Set)
+	source.setFailSnapshot(false)
+	source.setVersion(11)
+	source.snapshotFunc = func(v int64) *PolicySnapshot {
+		return &PolicySnapshot{version: v, createdAt: time.Now().UTC()} // missing catalog maps
+	}
+
+	if err := rt.SyncOnce(ctx); err == nil {
+		t.Fatalf("expected sync error when returned snapshot is structurally invalid")
+	}
+
+	preservedSnap, err = rt.Holder().Get()
+	if err != nil || preservedSnap != goodSnap || preservedSnap.Version() != 10 {
+		t.Fatalf("expected v10 snapshot preserved after invalid snapshot rejection")
+	}
+	if !rt.IsReady() {
+		t.Fatalf("expected runtime to remain ready with preserved valid v10 snapshot")
+	}
+}
+
+func TestRuntime_UnchangedVersion_ConfirmsWithoutReloading(t *testing.T) {
+	ctx := context.Background()
+	source := &mockSnapshotSource{version: 10}
+
+	rt, err := NewRuntime(source)
+	if err != nil {
+		t.Fatalf("create runtime: %v", err)
+	}
+
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if source.getLoadCount() != 1 {
+		t.Fatalf("expected 1 snapshot load on initial sync, got %d", source.getLoadCount())
+	}
+
+	snapBefore, err := rt.Holder().Get()
+	if err != nil {
+		t.Fatalf("get snapshot before: %v", err)
+	}
+	confirmedBefore := rt.Holder().LastSuccessfulRefresh()
+
+	time.Sleep(10 * time.Millisecond)
+
+	// Unchanged DB version (10 == 10) must confirm freshness without reloading snapshot
+	if err := rt.SyncOnce(ctx); err != nil {
+		t.Fatalf("unchanged version sync failed: %v", err)
+	}
+
+	if source.getLoadCount() != 1 {
+		t.Fatalf("expected LoadSnapshot NOT to be called when version unchanged, loadCount=%d", source.getLoadCount())
+	}
+	snapAfter, err := rt.Holder().Get()
+	if err != nil {
+		t.Fatalf("get snapshot after: %v", err)
+	}
+	if snapAfter != snapBefore {
+		t.Fatalf("expected snapshot pointer to remain unchanged without unnecessary replacement")
+	}
+	if !rt.Holder().LastSuccessfulRefresh().After(confirmedBefore) {
+		t.Fatalf("expected LastSuccessfulRefresh to advance on unchanged version confirmation")
 	}
 }

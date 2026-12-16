@@ -13,7 +13,7 @@ import (
 )
 
 type PostgresRoleRepository struct {
-	db         *dbconnector.DBConnector
+	pool       dbPool
 	outboxRepo OutboxRepository
 }
 
@@ -30,7 +30,7 @@ func NewPostgresRoleRepository(
 		ob = NewPostgresOutboxRepository(db)
 	}
 	return &PostgresRoleRepository{
-		db:         db,
+		pool:       resolvePool(db),
 		outboxRepo: ob,
 	}
 }
@@ -47,7 +47,7 @@ func (r *PostgresRoleRepository) GetByID(ctx context.Context, id uuid.UUID) (*mo
 	`
 
 	var role model.Role
-	err := r.db.Pool().QueryRow(ctx, query, id).Scan(
+	err := r.pool.QueryRow(ctx, query, id).Scan(
 		&role.ID,
 		&role.Name,
 		&role.Scope,
@@ -101,7 +101,7 @@ func (r *PostgresRoleRepository) GetByNameAndScope(
 	}
 
 	var role model.Role
-	err := r.db.Pool().QueryRow(ctx, query, args...).Scan(
+	err := r.pool.QueryRow(ctx, query, args...).Scan(
 		&role.ID,
 		&role.Name,
 		&role.Scope,
@@ -142,7 +142,7 @@ func (r *PostgresRoleRepository) ListByTenant(
 		ORDER BY scope ASC, name ASC
 	`
 
-	rows, err := r.db.Pool().Query(ctx, query, tenantID)
+	rows, err := r.pool.Query(ctx, query, tenantID)
 	if err != nil {
 		return nil, fmt.Errorf("list tenant roles: %w", err)
 	}
@@ -184,7 +184,7 @@ func (r *PostgresRoleRepository) ListPlatform(ctx context.Context) ([]model.Role
 		ORDER BY name ASC
 	`
 
-	rows, err := r.db.Pool().Query(ctx, query)
+	rows, err := r.pool.Query(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("list platform roles: %w", err)
 	}
@@ -237,7 +237,7 @@ func (r *PostgresRoleRepository) populatePermissionsForRoles(ctx context.Context
 		WHERE rp.role_id = ANY($1)
 		ORDER BY p.name ASC
 	`
-	rows, err := r.db.Pool().Query(ctx, query, roleIDs)
+	rows, err := r.pool.Query(ctx, query, roleIDs)
 	if err != nil {
 		return fmt.Errorf("batch get role permissions: %w", err)
 	}
@@ -281,7 +281,7 @@ func (r *PostgresRoleRepository) CreateCustom(
 		role.ID = id
 	}
 
-	tx, err := r.db.Pool().Begin(ctx)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -325,17 +325,18 @@ func (r *PostgresRoleRepository) CreateCustom(
 		}
 	}
 
-	if r.outboxRepo != nil {
-		payload := map[string]any{
-			"role_id":     role.ID.String(),
-			"name":        role.Name,
-			"scope":       role.Scope,
-			"tenant_id":   role.TenantID.String(),
-			"permissions": permissionIDs,
-		}
-		if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleCreated, "role", role.ID.String(), payload); err != nil {
-			return fmt.Errorf("write outbox event: %w", err)
-		}
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
+	payload := map[string]any{
+		"role_id":     role.ID.String(),
+		"name":        role.Name,
+		"scope":       role.Scope,
+		"tenant_id":   role.TenantID.String(),
+		"permissions": permissionIDs,
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleCreated, "role", role.ID.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -357,7 +358,7 @@ func (r *PostgresRoleRepository) UpdateCustom(
 		return fmt.Errorf("tenant ID is required")
 	}
 
-	tx, err := r.db.Pool().Begin(ctx)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -422,16 +423,17 @@ func (r *PostgresRoleRepository) UpdateCustom(
 		}
 	}
 
-	if r.outboxRepo != nil {
-		payload := map[string]any{
-			"role_id":     role.ID.String(),
-			"name":        role.Name,
-			"tenant_id":   role.TenantID.String(),
-			"permissions": permissionIDs,
-		}
-		if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleUpdated, "role", role.ID.String(), payload); err != nil {
-			return fmt.Errorf("write outbox event: %w", err)
-		}
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
+	payload := map[string]any{
+		"role_id":     role.ID.String(),
+		"name":        role.Name,
+		"tenant_id":   role.TenantID.String(),
+		"permissions": permissionIDs,
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleUpdated, "role", role.ID.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -449,7 +451,7 @@ func (r *PostgresRoleRepository) DeleteCustom(
 		return fmt.Errorf("role ID and tenant ID are required")
 	}
 
-	tx, err := r.db.Pool().Begin(ctx)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -504,14 +506,15 @@ func (r *PostgresRoleRepository) DeleteCustom(
 		return fmt.Errorf("role: %w", ErrNotFound)
 	}
 
-	if r.outboxRepo != nil {
-		payload := map[string]string{
-			"role_id":   id.String(),
-			"tenant_id": tenantID.String(),
-		}
-		if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleDeleted, "role", id.String(), payload); err != nil {
-			return fmt.Errorf("write outbox event: %w", err)
-		}
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
+	payload := map[string]string{
+		"role_id":   id.String(),
+		"tenant_id": tenantID.String(),
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventRoleDeleted, "role", id.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -535,7 +538,7 @@ func (r *PostgresRoleRepository) HasActiveAssignments(
 		)
 	`
 	var exists bool
-	if err := r.db.Pool().QueryRow(ctx, query, roleID).Scan(&exists); err != nil {
+	if err := r.pool.QueryRow(ctx, query, roleID).Scan(&exists); err != nil {
 		return false, fmt.Errorf("check active assignments: %w", err)
 	}
 
@@ -558,7 +561,7 @@ func (r *PostgresRoleRepository) GetRolePermissions(
 		ORDER BY p.name ASC
 	`
 
-	rows, err := r.db.Pool().Query(ctx, query, roleID)
+	rows, err := r.pool.Query(ctx, query, roleID)
 	if err != nil {
 		return nil, fmt.Errorf("get role permissions: %w", err)
 	}

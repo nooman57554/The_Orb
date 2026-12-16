@@ -88,19 +88,6 @@ func (m *mockTenantRepository) Create(ctx context.Context, tenant *model.Tenant)
 	return nil
 }
 
-func (m *mockTenantRepository) GetBySlug(ctx context.Context, slug string) (*model.Tenant, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	for _, t := range m.tenantsByID {
-		if t.Slug == slug {
-			copy := *t
-			return &copy, nil
-		}
-	}
-	return nil, repository.ErrNotFound
-}
-
 func (m *mockTenantRepository) List(ctx context.Context, offset, limit int) ([]model.Tenant, int, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

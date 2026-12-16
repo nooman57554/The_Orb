@@ -406,11 +406,6 @@ func (m *mockUserRepository) ListByTenant(ctx context.Context, tenantID uuid.UUI
 	return records, len(records), nil
 }
 
-func (m *mockUserRepository) Update(ctx context.Context, user *model.User) error {
-	m.users[user.ID] = user
-	return nil
-}
-
 func (m *mockUserRepository) SetStatus(ctx context.Context, id uuid.UUID, status string) error {
 	if u, ok := m.users[id]; ok {
 		u.Status = status
@@ -439,15 +434,6 @@ func (m *mockTenantRepository) Create(ctx context.Context, tenant *model.Tenant)
 func (m *mockTenantRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.Tenant, error) {
 	if t, ok := m.tenants[id]; ok {
 		return t, nil
-	}
-	return nil, repository.ErrNotFound
-}
-
-func (m *mockTenantRepository) GetBySlug(ctx context.Context, slug string) (*model.Tenant, error) {
-	for _, t := range m.tenants {
-		if t.Slug == slug {
-			return t, nil
-		}
 	}
 	return nil, repository.ErrNotFound
 }

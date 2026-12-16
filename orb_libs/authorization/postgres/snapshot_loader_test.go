@@ -3,8 +3,10 @@ package postgres
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nooman57554/The_Orb/orb_libs/authorization"
@@ -174,6 +176,133 @@ func TestSnapshotLoader_LoadSnapshot_VersionQueryFailureRollback(t *testing.T) {
 	if !tx.rolledBack {
 		t.Fatalf("expected transaction to be rolled back on error")
 	}
+}
+
+type mockRows struct {
+	data   [][]any
+	idx    int
+	closed bool
+}
+
+func (r *mockRows) Close()                                       { r.closed = true }
+func (r *mockRows) Err() error                                   { return nil }
+func (r *mockRows) CommandTag() pgconn.CommandTag                { return pgconn.CommandTag{} }
+func (r *mockRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (r *mockRows) Values() ([]any, error)                       { return nil, nil }
+func (r *mockRows) RawValues() [][]byte                          { return nil }
+func (r *mockRows) Conn() *pgx.Conn                              { return nil }
+func (r *mockRows) Next() bool {
+	if r.idx < len(r.data) {
+		r.idx++
+		return true
+	}
+	return false
+}
+func (r *mockRows) Scan(dest ...any) error {
+	row := r.data[r.idx-1]
+	for i := range dest {
+		switch d := dest[i].(type) {
+		case *string:
+			*d = row[i].(string)
+		case *uuid.UUID:
+			*d = row[i].(uuid.UUID)
+		case **uuid.UUID:
+			*d = row[i].(*uuid.UUID)
+		default:
+			return errors.New("unsupported scan dest")
+		}
+	}
+	return nil
+}
+
+func TestSnapshotLoader_LoadSnapshot_ConsistentViewAndCommit(t *testing.T) {
+	ctx := context.Background()
+
+	userID := uuid.New()
+	tenantID := uuid.New()
+	roleID := uuid.New()
+
+	var committed bool
+	var queryRows []*mockRows
+
+	tx := &mockTx{
+		queryRowFunc: func(ctx context.Context, sql string, args ...any) pgx.Row {
+			if !strings.Contains(sql, "authz_policy_version") {
+				t.Fatalf("expected query against authz_policy_version inside snapshot tx, got %q", sql)
+			}
+			return &mockRow{
+				scanFunc: func(dest ...any) error {
+					*(dest[0].(*int64)) = 7
+					return nil
+				},
+			}
+		},
+		queryFunc: func(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+			var rows *mockRows
+			switch {
+			case strings.Contains(sql, "FROM permissions"):
+				rows = &mockRows{data: [][]any{{authorization.PermTenantRead, "tenant"}}}
+			case strings.Contains(sql, "FROM roles"):
+				var nilTenant *uuid.UUID
+				rows = &mockRows{data: [][]any{{roleID, "TENANT_USER", "system_tenant", nilTenant}}}
+			case strings.Contains(sql, "FROM role_permissions"):
+				rows = &mockRows{data: [][]any{{roleID, authorization.PermTenantRead}}}
+			case strings.Contains(sql, "FROM users"):
+				rows = &mockRows{data: [][]any{{userID, "active"}}}
+			case strings.Contains(sql, "FROM tenants"):
+				rows = &mockRows{data: [][]any{{tenantID, "active"}}}
+			case strings.Contains(sql, "tenant_id IS NULL"):
+				rows = &mockRows{}
+			case strings.Contains(sql, "tenant_id IS NOT NULL"):
+				rows = &mockRows{data: [][]any{{userID, tenantID, roleID}}}
+			default:
+				return nil, errors.New("unexpected query: " + sql)
+			}
+			queryRows = append(queryRows, rows)
+			return rows, nil
+		},
+	}
+
+	// Override Commit tracking via wrapper tx
+	commitTx := &commitTrackingTx{mockTx: tx, onCommit: func() { committed = true }}
+
+	db := &mockDB{
+		beginTxFunc: func(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error) {
+			if txOptions.IsoLevel != pgx.RepeatableRead || txOptions.AccessMode != pgx.ReadOnly {
+				t.Fatalf("expected REPEATABLE READ READ ONLY tx, got %+v", txOptions)
+			}
+			return commitTx, nil
+		},
+	}
+
+	loader := NewSnapshotLoader(db)
+	snap, err := loader.LoadSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("expected LoadSnapshot to succeed, got %v", err)
+	}
+	if !committed {
+		t.Fatalf("expected read transaction to commit after validation")
+	}
+	if snap.Version() != 7 {
+		t.Fatalf("expected snapshot version 7 from same tx, got %d", snap.Version())
+	}
+	for i, r := range queryRows {
+		if !r.closed {
+			t.Errorf("expected row set %d to be closed", i)
+		}
+	}
+}
+
+type commitTrackingTx struct {
+	*mockTx
+	onCommit func()
+}
+
+func (c *commitTrackingTx) Commit(ctx context.Context) error {
+	if c.onCommit != nil {
+		c.onCommit()
+	}
+	return nil
 }
 
 // Compile-time check that SnapshotLoader implements authorization.SnapshotSource

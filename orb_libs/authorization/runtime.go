@@ -184,8 +184,10 @@ func (r *Runtime) Stop() {
 	}
 }
 
-// SyncOnce checks the latest policy version from the source and reloads if newer than the local version.
-// Concurrent calls are serialized to prevent older snapshots from replacing newer ones.
+// SyncOnce checks the latest policy version from the source and reloads if the database
+// version differs from the locally installed version (including version decreases caused by a
+// database restore or rollback) or if no valid snapshot is installed.
+// Concurrent calls are serialized to ensure consistent snapshot replacement.
 func (r *Runtime) SyncOnce(ctx context.Context) error {
 	r.syncMu.Lock()
 	defer r.syncMu.Unlock()
@@ -198,8 +200,8 @@ func (r *Runtime) SyncOnce(ctx context.Context) error {
 	}
 
 	currentVer := r.holder.Version()
-	if latestVer <= currentVer && r.holder.IsReady() {
-		// Local snapshot is already current; record success confirmation
+	if latestVer == currentVer && r.holder.IsReady() {
+		// Local snapshot matches the database version; record confirmation without reloading.
 		r.holder.RecordRefreshSuccess(now)
 		return nil
 	}
@@ -211,10 +213,6 @@ func (r *Runtime) SyncOnce(ctx context.Context) error {
 	}
 
 	if err := r.holder.Set(snapshot); err != nil {
-		if errors.Is(err, ErrOlderSnapshotVersion) {
-			// A concurrent reload already installed this or newer version
-			return nil
-		}
 		r.holder.RecordRefreshFailure(err, now)
 		return fmt.Errorf("install policy snapshot: %w", err)
 	}

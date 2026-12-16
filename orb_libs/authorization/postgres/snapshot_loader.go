@@ -75,11 +75,10 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load permissions catalog: %w", err)
 	}
-	defer permRows.Close()
-
 	for permRows.Next() {
 		var name, scope string
 		if err := permRows.Scan(&name, &scope); err != nil {
+			permRows.Close()
 			return nil, fmt.Errorf("scan permission: %w", err)
 		}
 		data.Permissions[name] = authorization.PermissionDefinition{
@@ -87,8 +86,10 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			Scope: authorization.Scope(scope),
 		}
 	}
-	if err := permRows.Err(); err != nil {
-		return nil, fmt.Errorf("permissions rows error: %w", err)
+	permErr := permRows.Err()
+	permRows.Close()
+	if permErr != nil {
+		return nil, fmt.Errorf("permissions rows error: %w", permErr)
 	}
 
 	// 3. Load Roles
@@ -96,8 +97,6 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load roles: %w", err)
 	}
-	defer roleRows.Close()
-
 	for roleRows.Next() {
 		var (
 			roleID   uuid.UUID
@@ -106,6 +105,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			tenantID *uuid.UUID
 		)
 		if err := roleRows.Scan(&roleID, &name, &scope, &tenantID); err != nil {
+			roleRows.Close()
 			return nil, fmt.Errorf("scan role: %w", err)
 		}
 
@@ -123,8 +123,10 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			Permissions: make([]string, 0),
 		}
 	}
-	if err := roleRows.Err(); err != nil {
-		return nil, fmt.Errorf("roles rows error: %w", err)
+	roleErr := roleRows.Err()
+	roleRows.Close()
+	if roleErr != nil {
+		return nil, fmt.Errorf("roles rows error: %w", roleErr)
 	}
 
 	// 4. Load Role Permissions
@@ -136,14 +138,13 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load role permissions: %w", err)
 	}
-	defer rpRows.Close()
-
 	for rpRows.Next() {
 		var (
 			roleID   uuid.UUID
 			permName string
 		)
 		if err := rpRows.Scan(&roleID, &permName); err != nil {
+			rpRows.Close()
 			return nil, fmt.Errorf("scan role permission: %w", err)
 		}
 		roleKey := roleID.String()
@@ -152,8 +153,10 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			data.Roles[roleKey] = role
 		}
 	}
-	if err := rpRows.Err(); err != nil {
-		return nil, fmt.Errorf("role permissions rows error: %w", err)
+	rpErr := rpRows.Err()
+	rpRows.Close()
+	if rpErr != nil {
+		return nil, fmt.Errorf("role permissions rows error: %w", rpErr)
 	}
 
 	// 5. Load Users
@@ -161,22 +164,23 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load users: %w", err)
 	}
-	defer userRows.Close()
-
 	for userRows.Next() {
 		var (
 			userID uuid.UUID
 			status string
 		)
 		if err := userRows.Scan(&userID, &status); err != nil {
+			userRows.Close()
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		data.Users[userID.String()] = authorization.UserPolicy{
 			Active: status == "active",
 		}
 	}
-	if err := userRows.Err(); err != nil {
-		return nil, fmt.Errorf("users rows error: %w", err)
+	userErr := userRows.Err()
+	userRows.Close()
+	if userErr != nil {
+		return nil, fmt.Errorf("users rows error: %w", userErr)
 	}
 
 	// 6. Load Tenants
@@ -184,22 +188,23 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load tenants: %w", err)
 	}
-	defer tenantRows.Close()
-
 	for tenantRows.Next() {
 		var (
 			tenantID uuid.UUID
 			status   string
 		)
 		if err := tenantRows.Scan(&tenantID, &status); err != nil {
+			tenantRows.Close()
 			return nil, fmt.Errorf("scan tenant: %w", err)
 		}
 		data.Tenants[tenantID.String()] = authorization.TenantPolicy{
 			Active: status == "active",
 		}
 	}
-	if err := tenantRows.Err(); err != nil {
-		return nil, fmt.Errorf("tenants rows error: %w", err)
+	tenantErr := tenantRows.Err()
+	tenantRows.Close()
+	if tenantErr != nil {
+		return nil, fmt.Errorf("tenants rows error: %w", tenantErr)
 	}
 
 	// 7. Load Platform Role Assignments
@@ -207,20 +212,21 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load platform role assignments: %w", err)
 	}
-	defer pRows.Close()
-
 	for pRows.Next() {
 		var (
 			userID uuid.UUID
 			roleID uuid.UUID
 		)
 		if err := pRows.Scan(&userID, &roleID); err != nil {
+			pRows.Close()
 			return nil, fmt.Errorf("scan platform role assignment: %w", err)
 		}
 		data.PlatformAssignments[userID.String()] = roleID.String()
 	}
-	if err := pRows.Err(); err != nil {
-		return nil, fmt.Errorf("platform assignments rows error: %w", err)
+	pErr := pRows.Err()
+	pRows.Close()
+	if pErr != nil {
+		return nil, fmt.Errorf("platform assignments rows error: %w", pErr)
 	}
 
 	// 8. Load Tenant Role Assignments
@@ -228,8 +234,6 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 	if err != nil {
 		return nil, fmt.Errorf("load tenant role assignments: %w", err)
 	}
-	defer tRows.Close()
-
 	for tRows.Next() {
 		var (
 			userID   uuid.UUID
@@ -237,6 +241,7 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 			roleID   uuid.UUID
 		)
 		if err := tRows.Scan(&userID, &tenantID, &roleID); err != nil {
+			tRows.Close()
 			return nil, fmt.Errorf("scan tenant role assignment: %w", err)
 		}
 		uKey := userID.String()
@@ -246,8 +251,10 @@ func (l *SnapshotLoader) LoadSnapshot(ctx context.Context) (*authorization.Polic
 		}
 		data.TenantAssignments[uKey][tKey] = roleID.String()
 	}
-	if err := tRows.Err(); err != nil {
-		return nil, fmt.Errorf("tenant assignments rows error: %w", err)
+	tErr := tRows.Err()
+	tRows.Close()
+	if tErr != nil {
+		return nil, fmt.Errorf("tenant assignments rows error: %w", tErr)
 	}
 
 	// 9. Build and validate immutable snapshot
