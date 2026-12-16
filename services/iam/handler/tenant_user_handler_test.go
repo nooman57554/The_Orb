@@ -78,8 +78,6 @@ func TestTenantUserHandler_ProvisionUser_Success(t *testing.T) {
 	tenantRepo := newMockTenantRepository()
 	roleRepo := &mockRoleRepoForHandler{roles: make(map[uuid.UUID]*model.Role)}
 	roleAssignRepo := &mockRoleAssignRepoForHandler{members: make(map[uuid.UUID][]model.TenantMemberRecord)}
-	authzRepo := newMockAuthzRepository()
-	sessionRepo := newMockSessionRepository(userRepo)
 
 	tenantID := uuid.New()
 	tenantRepo.Create(context.Background(), &model.Tenant{ID: tenantID, Status: "active"})
@@ -91,13 +89,12 @@ func TestTenantUserHandler_ProvisionUser_Success(t *testing.T) {
 		Scope: model.RoleScopeSystemTenant,
 	}
 
-	authzService, _ := service.NewAuthorizationService(authzRepo)
-	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignRepo, authzRepo, sessionRepo, authzService)
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
+	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
 
 	callerID := uuid.New()
-	authzRepo.grantTenant(callerID, tenantID, "user.create")
 
-	h := handler.NewTenantUserHandler(tenantUserService, authzService)
+	h := handler.NewTenantUserHandler(tenantUserService, roleAssignSvc)
 
 	body, _ := json.Marshal(map[string]any{
 		"email":    "alice@example.com",
@@ -121,40 +118,44 @@ func TestTenantUserHandler_DemoteLastAdmin_Conflict(t *testing.T) {
 	userRepo := newMockUserRepoForHandler()
 	tenantRepo := newMockTenantRepository()
 	roleRepo := &mockRoleRepoForHandler{roles: make(map[uuid.UUID]*model.Role)}
-	roleAssignRepo := &mockRoleAssignRepoForHandler{members: make(map[uuid.UUID][]model.TenantMemberRecord)}
-	authzRepo := newMockAuthzRepository()
-	sessionRepo := newMockSessionRepository(userRepo)
+	roleAssignRepo := &mockRoleAssignRepoForHandler{
+		members: make(map[uuid.UUID][]model.TenantMemberRecord),
+	}
 
 	tenantID := uuid.New()
 	tenantRepo.Create(context.Background(), &model.Tenant{ID: tenantID, Status: "active"})
 
 	adminRoleID := uuid.New()
-	roleRepo.roles[adminRoleID] = &model.Role{
+	adminRole := &model.Role{
 		ID:    adminRoleID,
 		Name:  "TENANT_ADMIN_RW",
 		Scope: model.RoleScopeSystemTenant,
 		Permissions: []model.Permission{
-			{Name: "user.assign_role"},
+			{Name: authorization.PermTenantUserAssignRole},
 		},
 	}
+	roleRepo.roles[adminRoleID] = adminRole
 
 	memberRoleID := uuid.New()
-	roleRepo.roles[memberRoleID] = &model.Role{
+	memberRole := &model.Role{
 		ID:    memberRoleID,
 		Name:  "TENANT_USER",
 		Scope: model.RoleScopeSystemTenant,
 	}
+	roleRepo.roles[memberRoleID] = memberRole
 
 	adminUserID := uuid.New()
 	userRepo.Create(context.Background(), &model.User{ID: adminUserID, Email: "admin@example.com", Status: "active"})
-	userRepo.CreateWithTenantRole(context.Background(), &model.User{ID: adminUserID}, tenantID, adminRoleID)
 
-	authzService, _ := service.NewAuthorizationService(authzRepo)
-	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignRepo, authzRepo, sessionRepo, authzService)
+	roleAssignRepo.tenantRoles = map[uuid.UUID]map[uuid.UUID]*model.Role{
+		adminUserID: {tenantID: adminRole},
+	}
+	roleAssignRepo.activeTenantAdmins = map[uuid.UUID]int{tenantID: 1}
 
-	authzRepo.grantTenant(adminUserID, tenantID, "user.assign_role")
+	roleAssignSvc, _ := service.NewRoleAssignmentService(roleAssignRepo, roleRepo, userRepo, tenantRepo)
+	tenantUserService, _ := service.NewTenantUserService(userRepo, tenantRepo, roleRepo, roleAssignSvc)
 
-	h := handler.NewTenantUserHandler(tenantUserService, authzService)
+	h := handler.NewTenantUserHandler(tenantUserService, roleAssignSvc)
 
 	body, _ := json.Marshal(map[string]any{
 		"role_id": memberRoleID.String(),

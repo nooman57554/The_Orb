@@ -1,36 +1,20 @@
 package handler
 
 import (
-	"errors"
 	"net/http"
 	"time"
 
 	"github.com/nooman57554/The_Orb/orb_libs/httpx"
-	"github.com/nooman57554/The_Orb/orb_libs/identity"
-	"github.com/nooman57554/The_Orb/services/iam/model"
-	"github.com/nooman57554/The_Orb/services/iam/repository"
 	"github.com/nooman57554/The_Orb/services/iam/service"
 )
 
 type PermissionHandler struct {
-	permRepo     repository.PermissionRepository
-	roleService  *service.RoleService
-	authzService *service.AuthorizationService
+	roleService *service.RoleService
 }
 
-func NewPermissionHandler(
-	permRepo repository.PermissionRepository,
-	authzService *service.AuthorizationService,
-	roleService ...*service.RoleService,
-) *PermissionHandler {
-	var rs *service.RoleService
-	if len(roleService) > 0 {
-		rs = roleService[0]
-	}
+func NewPermissionHandler(roleService *service.RoleService) *PermissionHandler {
 	return &PermissionHandler{
-		permRepo:     permRepo,
-		roleService:  rs,
-		authzService: authzService,
+		roleService: roleService,
 	}
 }
 
@@ -46,53 +30,10 @@ type listPermissionsResponse struct {
 	Permissions []permissionItemResponse `json:"permissions"`
 }
 
+// ListPermissions lists all permissions in the catalog.
+// Route-level authorization is enforced by the shared authorizer middleware.
 func (h *PermissionHandler) ListPermissions(w http.ResponseWriter, r *http.Request) {
-	principal, ok := identity.PrincipalFromContext(r.Context())
-	if !ok {
-		httpx.WriteProblem(
-			w,
-			http.StatusUnauthorized,
-			"Unauthorized",
-			"Authentication is required.",
-		)
-		return
-	}
-
-	// Permission catalog read is permitted with platform permission.read OR any tenant permission.read
-	err := h.authzService.AuthorizePlatform(r.Context(), principal, "permission.read")
-	if err != nil {
-		if errors.Is(err, service.ErrUnauthorized) {
-			httpx.WriteProblem(w, http.StatusUnauthorized, "Unauthorized", "Authentication is required.")
-			return
-		}
-		// If not platform, check if caller holds permission.read on their tenant if tenant_id query is provided
-		tenantIDStr := r.URL.Query().Get("tenant_id")
-		tenantAuthOk := false
-		if tenantIDStr != "" {
-			if tenantID, parseErr := parseUUID(tenantIDStr); parseErr == nil {
-				if tErr := h.authzService.AuthorizeTenant(r.Context(), principal, tenantID, "permission.read"); tErr == nil {
-					tenantAuthOk = true
-				}
-			}
-		}
-
-		if !tenantAuthOk {
-			httpx.WriteProblem(
-				w,
-				http.StatusForbidden,
-				"Forbidden",
-				"You are not authorized to view the permission catalog.",
-			)
-			return
-		}
-	}
-
-	var perms []model.Permission
-	if h.roleService != nil {
-		perms, err = h.roleService.ListPermissions(r.Context())
-	} else if h.permRepo != nil {
-		perms, err = h.permRepo.ListAll(r.Context())
-	}
+	perms, err := h.roleService.ListPermissions(r.Context())
 	if err != nil {
 		httpx.WriteProblem(
 			w,

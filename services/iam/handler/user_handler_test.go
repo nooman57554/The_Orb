@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nooman57554/The_Orb/orb_libs/authorization"
 	"github.com/nooman57554/The_Orb/orb_libs/httpx"
 	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/orb_libs/identity/httpauth"
@@ -79,19 +80,6 @@ func (m *mockUserRepository) GetByEmail(ctx context.Context, email string) (*mod
 		return nil, repository.ErrNotFound
 	}
 	return u, nil
-}
-
-func (m *mockUserRepository) Update(ctx context.Context, user *model.User) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if _, ok := m.usersByID[user.ID]; !ok {
-		return repository.ErrNotFound
-	}
-	user.UpdatedAt = time.Now()
-	m.usersByID[user.ID] = user
-	m.usersByEmail[user.Email] = user
-	return nil
 }
 
 func (m *mockUserRepository) CreateWithTenantRole(ctx context.Context, user *model.User, tenantID, roleID uuid.UUID) error {
@@ -172,8 +160,6 @@ func (m *mockSessionChecker) IsActive(ctx context.Context, sessionID uuid.UUID) 
 type mockAuthzRepository struct {
 	platformPerms map[uuid.UUID]map[string]bool
 	tenantPerms   map[uuid.UUID]map[uuid.UUID]map[string]bool
-	tenantRoles   map[uuid.UUID]map[uuid.UUID]*model.Role
-	activeAdmins  map[uuid.UUID]int
 	forceError    bool
 }
 
@@ -181,8 +167,6 @@ func newMockAuthzRepository() *mockAuthzRepository {
 	return &mockAuthzRepository{
 		platformPerms: make(map[uuid.UUID]map[string]bool),
 		tenantPerms:   make(map[uuid.UUID]map[uuid.UUID]map[string]bool),
-		tenantRoles:   make(map[uuid.UUID]map[uuid.UUID]*model.Role),
-		activeAdmins:  make(map[uuid.UUID]int),
 	}
 }
 
@@ -203,74 +187,56 @@ func (m *mockAuthzRepository) grantTenant(userID, tenantID uuid.UUID, permission
 	m.tenantPerms[userID][tenantID][permission] = true
 }
 
-func (m *mockAuthzRepository) HasPlatformPermission(ctx context.Context, userID uuid.UUID, permission string) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
-	}
-	if m.platformPerms[userID] != nil && m.platformPerms[userID][permission] {
-		return true, nil
-	}
-	return false, nil
-}
+func (m *mockAuthzRepository) IsReady() bool { return true }
 
-func (m *mockAuthzRepository) HasTenantPermission(ctx context.Context, userID, tenantID uuid.UUID, permission string) (bool, error) {
+func (m *mockAuthzRepository) Authorize(ctx context.Context, req authorization.AuthorizationRequest) (authorization.Decision, error) {
 	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
+		return authorization.Decision{}, errors.New("database connection refused: i/o timeout")
 	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil && m.tenantPerms[userID][tenantID][permission] {
-		return true, nil
+	if req.Principal == nil || !req.Principal.IsValid() {
+		return authorization.Decision{Allowed: false, Reason: authorization.ReasonUnauthenticated}, nil
 	}
-	return false, nil
-}
-
-func (m *mockAuthzRepository) UserBelongsToTenant(ctx context.Context, userID, tenantID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
+	// Self-profile access
+	if req.ResourceType == "user" && req.ResourceID == req.Principal.UserID.String() {
+		return authorization.Decision{Allowed: true, Reason: authorization.ReasonAllowed}, nil
 	}
-	if m.tenantPerms[userID] != nil && m.tenantPerms[userID][tenantID] != nil {
-		return true, nil
-	}
-	return false, nil
-}
-
-func (m *mockAuthzRepository) GetTenantRole(ctx context.Context, userID, tenantID uuid.UUID) (*model.Role, error) {
-	if m.forceError {
-		return nil, errors.New("database connection refused: i/o timeout")
-	}
-	if m.tenantRoles != nil && m.tenantRoles[userID] != nil && m.tenantRoles[userID][tenantID] != nil {
-		return m.tenantRoles[userID][tenantID], nil
-	}
-	return &model.Role{
-		Name:  "TENANT_ADMIN_RW",
-		Scope: model.RoleScopeSystemTenant,
-	}, nil
-}
-
-func (m *mockAuthzRepository) CountActiveTenantAdmins(ctx context.Context, tenantID uuid.UUID) (int, error) {
-	if m.forceError {
-		return 0, errors.New("database connection refused: i/o timeout")
-	}
-	if m.activeAdmins != nil {
-		if count, ok := m.activeAdmins[tenantID]; ok {
-			return count, nil
+	scope, exists := authorization.ScopeOf(req.Permission)
+	if !exists {
+		if strings.HasPrefix(req.Permission, "platform.") {
+			scope = authorization.ScopePlatform
+		} else {
+			scope = authorization.ScopeTenant
 		}
 	}
-	return 1, nil
-}
 
-func (m *mockAuthzRepository) IsUserActive(ctx context.Context, userID uuid.UUID) (bool, error) {
-	if m.forceError {
-		return false, errors.New("database connection refused: i/o timeout")
+	if scope == authorization.ScopePlatform {
+		if m.platformPerms[req.Principal.UserID] != nil {
+			if m.platformPerms[req.Principal.UserID][req.Permission] {
+				return authorization.Decision{Allowed: true, Reason: authorization.ReasonAllowed}, nil
+			}
+		}
+		return authorization.Decision{Allowed: false, Reason: authorization.ReasonMissingPermission}, nil
 	}
-	return true, nil
+
+	// Tenant scope: must NOT check platform perms!
+	if req.TenantID != "" {
+		tID, err := uuid.Parse(req.TenantID)
+		if err == nil && m.tenantPerms[req.Principal.UserID] != nil && m.tenantPerms[req.Principal.UserID][tID] != nil {
+			if m.tenantPerms[req.Principal.UserID][tID][req.Permission] {
+				return authorization.Decision{Allowed: true, Reason: authorization.ReasonAllowed}, nil
+			}
+		}
+	}
+	return authorization.Decision{Allowed: false, Reason: authorization.ReasonMissingPermission}, nil
 }
 
 type handlerFixture struct {
 	userRepo         *mockUserRepository
 	authzRepo        *mockAuthzRepository
 	userService      *service.UserService
-	authzService     *service.AuthorizationService
+	authorizer       *authorization.Authorizer
 	userHandler      *handler.UserHandler
+	getUserHandler   http.HandlerFunc
 	jwtManager       *auth.JWTManager
 	sessionChecker   *mockSessionChecker
 	bearerMiddleware *httpauth.BearerMiddleware
@@ -282,11 +248,15 @@ func setupHandlerFixture(t *testing.T) *handlerFixture {
 	userRepo := newMockUserRepository()
 	authzRepo := newMockAuthzRepository()
 	userService := service.NewUserService(userRepo)
-	authzService, err := service.NewAuthorizationService(authzRepo)
+	authorizer, err := authorization.NewAuthorizer(authzRepo)
 	if err != nil {
-		t.Fatalf("create authorization service: %v", err)
+		t.Fatalf("create authorizer: %v", err)
 	}
-	userHandler := handler.NewUserHandler(userService, authzService)
+	userHandler := handler.NewUserHandler(userService)
+	getUserHandler := authorizer.Require(
+		authorization.PermPlatformUserRead,
+		authorization.ResourceRouteParam("user", "id"),
+	)(userHandler.GetUser)
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -329,8 +299,9 @@ func setupHandlerFixture(t *testing.T) *handlerFixture {
 		userRepo:         userRepo,
 		authzRepo:        authzRepo,
 		userService:      userService,
-		authzService:     authzService,
+		authorizer:       authorizer,
 		userHandler:      userHandler,
+		getUserHandler:   getUserHandler,
 		jwtManager:       jwtManager,
 		sessionChecker:   sessionChecker,
 		bearerMiddleware: bearerMiddleware,
@@ -345,7 +316,7 @@ func TestUserHandler_GetUser_NoToken(t *testing.T) {
 	req.SetPathValue("id", userID.String())
 	rec := httptest.NewRecorder()
 
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusUnauthorized {
 		t.Errorf("expected status %d, got %d", http.StatusUnauthorized, rec.Code)
@@ -395,7 +366,7 @@ func TestUserHandler_GetUser_SelfLookup_Success(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected status %d, got %d. Body: %s", http.StatusOK, rec.Code, rec.Body.String())
@@ -446,7 +417,7 @@ func TestUserHandler_GetUser_OtherUserLookup_Forbidden(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected status %d, got %d. Body: %s", http.StatusForbidden, rec.Code, rec.Body.String())
@@ -481,7 +452,7 @@ func TestUserHandler_GetUser_InvalidPathUUID_BadRequest(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected status %d, got %d. Body: %s", http.StatusBadRequest, rec.Code, rec.Body.String())
@@ -517,7 +488,7 @@ func TestUserHandler_GetUser_NonExistentUser_NotFound(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("expected status %d, got %d. Body: %s", http.StatusNotFound, rec.Code, rec.Body.String())
@@ -558,7 +529,7 @@ func TestUserHandler_GetUser_SpoofedHeaderIgnored(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("expected status %d, got %d. Header spoofing was not blocked!", http.StatusForbidden, rec.Code)
@@ -573,8 +544,8 @@ func TestUserHandler_GetUser_PlatformAdmin_OtherUserLookup_Success(t *testing.T)
 	_ = f.userRepo.Create(context.Background(), admin)
 	_ = f.userRepo.Create(context.Background(), victim)
 
-	// Grant platform-scoped user.read to admin
-	f.authzRepo.grantPlatform(admin.ID, "user.read")
+	// Grant platform-scoped platform.user.read to admin
+	f.authzRepo.grantPlatform(admin.ID, authorization.PermPlatformUserRead)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/users/"+victim.ID.String(), nil)
 	req.SetPathValue("id", victim.ID.String())
@@ -588,7 +559,7 @@ func TestUserHandler_GetUser_PlatformAdmin_OtherUserLookup_Success(t *testing.T)
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for platform admin reading another user, got %d: %s", rec.Code, rec.Body.String())
@@ -614,9 +585,9 @@ func TestUserHandler_GetUser_TenantAdmin_OtherUserLookup_Forbidden(t *testing.T)
 	_ = f.userRepo.Create(context.Background(), tenantAdmin)
 	_ = f.userRepo.Create(context.Background(), otherUser)
 
-	// Grant tenant-scoped user.read to tenantAdmin in tenant1
+	// Grant tenant-scoped tenant.user.read to tenantAdmin in tenant1
 	tenant1 := uuid.New()
-	f.authzRepo.grantTenant(tenantAdmin.ID, tenant1, "user.read")
+	f.authzRepo.grantTenant(tenantAdmin.ID, tenant1, authorization.PermTenantUserRead)
 
 	req := httptest.NewRequest(http.MethodGet, "/v1/users/"+otherUser.ID.String(), nil)
 	req.SetPathValue("id", otherUser.ID.String())
@@ -630,11 +601,11 @@ func TestUserHandler_GetUser_TenantAdmin_OtherUserLookup_Forbidden(t *testing.T)
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
-	// CRITICAL RULE: Tenant-scoped user.read must NOT grant platform-wide user lookup!
+	// CRITICAL RULE: Tenant-scoped tenant.user.read must NOT grant platform-wide user lookup!
 	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 Forbidden: tenant-scoped user.read must not authorize platform-wide user lookup, got %d", rec.Code)
+		t.Fatalf("expected 403 Forbidden: tenant-scoped tenant.user.read must not authorize platform-wide user lookup, got %d", rec.Code)
 	}
 }
 
@@ -660,7 +631,7 @@ func TestUserHandler_GetUser_AuthzDBError_Returns500(t *testing.T) {
 	req = req.WithContext(ctx)
 
 	rec := httptest.NewRecorder()
-	f.userHandler.GetUser(rec, req)
+	f.getUserHandler(rec, req)
 
 	if rec.Code != http.StatusInternalServerError {
 		t.Fatalf("expected 500 Internal Server Error on database error, got %d: %s", rec.Code, rec.Body.String())
@@ -682,7 +653,7 @@ func TestFullRoute_ServeMux_Integration(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/users", f.userHandler.CreateUser)
-	mux.HandleFunc("GET /v1/users/{id}", f.userHandler.GetUser)
+	mux.HandleFunc("GET /v1/users/{id}", f.getUserHandler)
 
 	appHandler := f.bearerMiddleware.Require(mux)
 
@@ -822,8 +793,7 @@ func TestRegression_ProtectedEndpoint_RejectsInactiveOrSuspendedUser(t *testing.
 	}
 
 	// 2. Suspend user: previously valid token must immediately be rejected
-	user.Status = "suspended"
-	_ = f.userRepo.Update(context.Background(), user)
+	_ = f.userRepo.SetStatus(context.Background(), user.ID, "suspended")
 	{
 		req := httptest.NewRequest(http.MethodGet, "/v1/users/"+user.ID.String(), nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -835,8 +805,7 @@ func TestRegression_ProtectedEndpoint_RejectsInactiveOrSuspendedUser(t *testing.
 	}
 
 	// 3. Deactivate user: previously valid token must also be rejected
-	user.Status = "deactivated"
-	_ = f.userRepo.Update(context.Background(), user)
+	_ = f.userRepo.SetStatus(context.Background(), user.ID, "deactivated")
 	{
 		req := httptest.NewRequest(http.MethodGet, "/v1/users/"+user.ID.String(), nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -1026,4 +995,144 @@ func TestUserHandler_CreateUser_ConcurrentRegistration_Conflict(t *testing.T) {
 	if conflictCount != concurrency-1 {
 		t.Errorf("expected %d conflict responses, got %d", concurrency-1, conflictCount)
 	}
+}
+
+func TestUserHandler_CreateUser_RouteAuthorization(t *testing.T) {
+	f := setupHandlerFixture(t)
+
+	platformAdmin := &model.User{ID: uuid.New(), Email: "padmin@example.com", Status: "active"}
+	plainUser := &model.User{ID: uuid.New(), Email: "member@example.com", Status: "active"}
+	tenantAdmin := &model.User{ID: uuid.New(), Email: "tadmin@example.com", Status: "active"}
+	_ = f.userRepo.Create(context.Background(), platformAdmin)
+	_ = f.userRepo.Create(context.Background(), plainUser)
+	_ = f.userRepo.Create(context.Background(), tenantAdmin)
+
+	tenantID := uuid.New()
+	platformRoleID := uuid.New()
+	tenantAdminRoleID := uuid.New()
+
+	snapshot, err := authorization.NewPolicySnapshot(authorization.SnapshotData{
+		Version:   1,
+		CreatedAt: time.Now().UTC(),
+		Users: map[string]authorization.UserPolicy{
+			platformAdmin.ID.String(): {Active: true},
+			plainUser.ID.String():     {Active: true},
+			tenantAdmin.ID.String():   {Active: true},
+		},
+		Tenants: map[string]authorization.TenantPolicy{
+			tenantID.String(): {Active: true},
+		},
+		PlatformAssignments: map[string]string{
+			platformAdmin.ID.String(): platformRoleID.String(),
+		},
+		TenantAssignments: map[string]map[string]string{
+			tenantAdmin.ID.String(): {
+				tenantID.String(): tenantAdminRoleID.String(),
+			},
+		},
+		Roles: map[string]authorization.RolePolicy{
+			platformRoleID.String(): {
+				ID:          platformRoleID.String(),
+				Name:        "PLATFORM_ADMIN",
+				Scope:       authorization.RoleScopePlatform,
+				Permissions: []string{authorization.PermPlatformUserCreate},
+			},
+			tenantAdminRoleID.String(): {
+				ID:    tenantAdminRoleID.String(),
+				Name:  "TENANT_ADMIN_RW",
+				Scope: authorization.RoleScopeSystemTenant,
+				Permissions: []string{
+					authorization.PermTenantUserCreate,
+					authorization.PermTenantUserRead,
+				},
+			},
+		},
+		Permissions: map[string]authorization.PermissionDefinition{
+			authorization.PermPlatformUserCreate: {Name: authorization.PermPlatformUserCreate, Scope: authorization.ScopePlatform},
+			authorization.PermTenantUserCreate:   {Name: authorization.PermTenantUserCreate, Scope: authorization.ScopeTenant},
+			authorization.PermTenantUserRead:     {Name: authorization.PermTenantUserRead, Scope: authorization.ScopeTenant},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create policy snapshot: %v", err)
+	}
+
+	holder := authorization.NewSnapshotHolder()
+	if err := holder.Set(snapshot); err != nil {
+		t.Fatalf("install snapshot: %v", err)
+	}
+	engine := authorization.NewLocalEngine(holder)
+	authorizer, err := authorization.NewAuthorizer(engine)
+	if err != nil {
+		t.Fatalf("create authorizer: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/users", authorizer.Require(authorization.PermPlatformUserCreate)(f.userHandler.CreateUser))
+	appHandler := f.bearerMiddleware.Require(mux)
+
+	issueToken := func(userID uuid.UUID) string {
+		sessID := uuid.New()
+		f.sessionChecker.activeSessions[sessID] = true
+		f.sessionChecker.sessionUsers[sessID] = userID
+		tok, err := f.jwtManager.CreateAccessToken(auth.Claims{
+			UserID:    userID,
+			SessionID: sessID,
+		})
+		if err != nil {
+			t.Fatalf("create access token: %v", err)
+		}
+		return tok
+	}
+
+	t.Run("platform admin with platform.user.create can create global user", func(t *testing.T) {
+		body := `{"email":"created-global@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(platformAdmin.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("expected 201 Created for platform admin, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("authenticated user without platform.user.create is denied", func(t *testing.T) {
+		body := `{"email":"blocked-plain@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(plainUser.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for authenticated user without permission, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("tenant-scoped admin cannot create global users", func(t *testing.T) {
+		body := `{"email":"blocked-tadmin@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+issueToken(tenantAdmin.ID))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 Forbidden for tenant admin on global user creation, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("unauthenticated caller is rejected", func(t *testing.T) {
+		body := `{"email":"blocked-anon@example.com","password":"StrongPassword123!"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/users", strings.NewReader(body))
+		rec := httptest.NewRecorder()
+
+		appHandler.ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 Unauthorized for unauthenticated caller, got %d: %s", rec.Code, rec.Body.String())
+		}
+	})
 }

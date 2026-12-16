@@ -16,12 +16,9 @@ var (
 
 type RoleRepository interface {
 	GetByID(ctx context.Context, id uuid.UUID) (*model.Role, error)
-	GetByNameAndScope(ctx context.Context, name, scope string, tenantID *uuid.UUID) (*model.Role, error)
 	ListByTenant(ctx context.Context, tenantID uuid.UUID) ([]model.Role, error)
 	ListPlatform(ctx context.Context) ([]model.Role, error)
 	CreateCustom(ctx context.Context, role *model.Role, permissionIDs []uuid.UUID) error
 	UpdateCustom(ctx context.Context, role *model.Role, permissionIDs []uuid.UUID) error
 	DeleteCustom(ctx context.Context, id, tenantID uuid.UUID) error
-	HasActiveAssignments(ctx context.Context, roleID uuid.UUID) (bool, error)
-	GetRolePermissions(ctx context.Context, roleID uuid.UUID) ([]model.Permission, error)
 }

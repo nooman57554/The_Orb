@@ -178,18 +178,6 @@ func (m *mockSessionRepository) IsActive(ctx context.Context, sessionID uuid.UUI
 	return true, nil
 }
 
-func (m *mockSessionRepository) RevokeAllByUserID(ctx context.Context, userID uuid.UUID) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	now := time.Now()
-	for _, s := range m.sessionsByID {
-		if s.UserID == userID && s.RevokedAt == nil {
-			s.RevokedAt = &now
-		}
-	}
-	return nil
-}
-
 type authTestFixture struct {
 	userRepo         *mockUserRepositoryWithDBErrors
 	sessionRepo      *mockSessionRepository
@@ -390,9 +378,7 @@ func TestAuthHandler_Login_TimingAndEnumerationDefense(t *testing.T) {
 
 	// 4. Inactive user -> 401
 	{
-		user, _ := f.userRepo.GetByID(context.Background(), createdUser.ID)
-		user.Status = "suspended"
-		_ = f.userRepo.Update(context.Background(), user)
+		_ = f.userRepo.SetStatus(context.Background(), createdUser.ID, "suspended")
 
 		body, _ := json.Marshal(map[string]string{
 			"email":    "existing@example.com",

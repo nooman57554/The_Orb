@@ -18,16 +18,25 @@ var (
 )
 
 type PostgresUserRepository struct {
-	db *dbconnector.DBConnector
+	pool       dbPool
+	outboxRepo OutboxRepository
 }
 
 var _ UserRepository = (*PostgresUserRepository)(nil)
 
 func NewPostgresUserRepository(
 	db *dbconnector.DBConnector,
+	outboxRepo ...OutboxRepository,
 ) *PostgresUserRepository {
+	var ob OutboxRepository
+	if len(outboxRepo) > 0 && outboxRepo[0] != nil {
+		ob = outboxRepo[0]
+	} else {
+		ob = NewPostgresOutboxRepository(db)
+	}
 	return &PostgresUserRepository{
-		db: db,
+		pool:       resolvePool(db),
+		outboxRepo: ob,
 	}
 }
 
@@ -50,7 +59,7 @@ func (r *PostgresUserRepository) GetByID(
 
 	var user model.User
 
-	err := r.db.Pool().QueryRow(ctx, query, id).Scan(
+	err := r.pool.QueryRow(ctx, query, id).Scan(
 		&user.ID,
 		&user.Email,
 		&user.PasswordHash,
@@ -88,7 +97,7 @@ func (r *PostgresUserRepository) GetByEmail(
 
 	var user model.User
 
-	err := r.db.Pool().QueryRow(ctx, query, email).Scan(
+	err := r.pool.QueryRow(ctx, query, email).Scan(
 		&user.ID,
 		&user.Email,
 		&user.PasswordHash,
@@ -120,6 +129,16 @@ func (r *PostgresUserRepository) Create(
 		user.ID = id
 	}
 
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin create user tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
 	const query = `
 		INSERT INTO users (
 			id,
@@ -130,7 +149,7 @@ func (r *PostgresUserRepository) Create(
 		VALUES ($1, $2, $3, $4)
 		RETURNING created_at, updated_at
 	`
-	err := r.db.Pool().QueryRow(ctx, query, user.ID, user.Email, user.PasswordHash, user.Status).Scan(
+	err = tx.QueryRow(ctx, query, user.ID, user.Email, user.PasswordHash, user.Status).Scan(
 		&user.CreatedAt,
 		&user.UpdatedAt,
 	)
@@ -143,43 +162,16 @@ func (r *PostgresUserRepository) Create(
 		return fmt.Errorf("create user: %w", err)
 	}
 
-	return nil
-}
-
-func (r *PostgresUserRepository) Update(
-	ctx context.Context,
-	user *model.User,
-) error {
-
-	const query = `
-		UPDATE users
-		SET
-			email = $1,
-			password_hash = $2,
-			status = $3
-		WHERE id = $4
-		RETURNING updated_at
-	`
-
-	err := r.db.Pool().QueryRow(
-		ctx,
-		query,
-		user.Email,
-		user.PasswordHash,
-		user.Status,
-		user.ID,
-	).Scan(
-		&user.UpdatedAt,
-	)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return fmt.Errorf("user: %w", ErrNotFound)
-		}
-
-		return fmt.Errorf("update user: %w", err)
+	payload := map[string]string{
+		"user_id": user.ID.String(),
+		"email":   user.Email,
+		"status":  user.Status,
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventUserCreated, "user", user.ID.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
 	}
 
-	return nil
+	return tx.Commit(ctx)
 }
 
 func (r *PostgresUserRepository) CreateWithTenantRole(
@@ -193,6 +185,9 @@ func (r *PostgresUserRepository) CreateWithTenantRole(
 	if tenantID == uuid.Nil || roleID == uuid.Nil {
 		return fmt.Errorf("tenant ID and role ID are required")
 	}
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
 	if user.ID == uuid.Nil {
 		id, err := uuid.NewV7()
 		if err != nil {
@@ -204,7 +199,7 @@ func (r *PostgresUserRepository) CreateWithTenantRole(
 		user.Status = "active"
 	}
 
-	tx, err := r.db.Pool().Begin(ctx)
+	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
 	}
@@ -241,6 +236,15 @@ func (r *PostgresUserRepository) CreateWithTenantRole(
 		return fmt.Errorf("assign tenant role: %w", err)
 	}
 
+	payload := map[string]string{
+		"user_id":   user.ID.String(),
+		"tenant_id": tenantID.String(),
+		"role_id":   roleID.String(),
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventTenantRoleAssigned, "tenant", tenantID.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
+	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
 	}
@@ -273,7 +277,7 @@ func (r *PostgresUserRepository) GetByIDInTenant(
 	`
 
 	var record model.TenantMemberRecord
-	err := r.db.Pool().QueryRow(ctx, query, userID, tenantID).Scan(
+	err := r.pool.QueryRow(ctx, query, userID, tenantID).Scan(
 		&record.UserID,
 		&record.Email,
 		&record.Status,
@@ -313,7 +317,7 @@ func (r *PostgresUserRepository) ListByTenant(
 		WHERE tenant_id = $1
 	`
 	var total int
-	if err := r.db.Pool().QueryRow(ctx, countQuery, tenantID).Scan(&total); err != nil {
+	if err := r.pool.QueryRow(ctx, countQuery, tenantID).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count tenant members: %w", err)
 	}
 
@@ -334,7 +338,7 @@ func (r *PostgresUserRepository) ListByTenant(
 		LIMIT $2 OFFSET $3
 	`
 
-	rows, err := r.db.Pool().Query(ctx, query, tenantID, limit, offset)
+	rows, err := r.pool.Query(ctx, query, tenantID, limit, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list tenant members: %w", err)
 	}
@@ -372,6 +376,15 @@ func (r *PostgresUserRepository) SetStatus(
 	if id == uuid.Nil {
 		return fmt.Errorf("user ID is required")
 	}
+	if r.outboxRepo == nil {
+		return fmt.Errorf("outbox repository is required")
+	}
+
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
 
 	const query = `
 		UPDATE users
@@ -379,7 +392,7 @@ func (r *PostgresUserRepository) SetStatus(
 		WHERE id = $2
 	`
 
-	res, err := r.db.Pool().Exec(ctx, query, status, id)
+	res, err := tx.Exec(ctx, query, status, id)
 	if err != nil {
 		return fmt.Errorf("set user status: %w", err)
 	}
@@ -388,5 +401,13 @@ func (r *PostgresUserRepository) SetStatus(
 		return fmt.Errorf("user: %w", ErrNotFound)
 	}
 
-	return nil
+	payload := map[string]string{
+		"user_id": id.String(),
+		"status":  status,
+	}
+	if _, err := r.outboxRepo.WriteEvent(ctx, tx, EventUserStatusChanged, "user", id.String(), payload); err != nil {
+		return fmt.Errorf("write outbox event: %w", err)
+	}
+
+	return tx.Commit(ctx)
 }

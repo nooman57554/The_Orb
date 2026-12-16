@@ -18,12 +18,6 @@ func TestPostgresTenantRepository_InvalidInputs(t *testing.T) {
 		t.Fatal("expected error for nil UUID in GetByID")
 	}
 
-	// GetBySlug with empty slug returns ErrNotFound directly
-	_, err = repo.GetBySlug(context.Background(), "")
-	if err == nil {
-		t.Fatal("expected error for empty slug in GetBySlug")
-	}
-
 	// Update with nil tenant or nil ID returns error directly
 	err = repo.Update(context.Background(), nil)
 	if err == nil {

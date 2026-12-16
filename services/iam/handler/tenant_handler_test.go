@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nooman57554/The_Orb/orb_libs/authorization"
 	"github.com/nooman57554/The_Orb/orb_libs/httpx"
 	"github.com/nooman57554/The_Orb/orb_libs/identity"
 	"github.com/nooman57554/The_Orb/orb_libs/identity/httpauth"
@@ -87,19 +88,6 @@ func (m *mockTenantRepository) Create(ctx context.Context, tenant *model.Tenant)
 	return nil
 }
 
-func (m *mockTenantRepository) GetBySlug(ctx context.Context, slug string) (*model.Tenant, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	for _, t := range m.tenantsByID {
-		if t.Slug == slug {
-			copy := *t
-			return &copy, nil
-		}
-	}
-	return nil, repository.ErrNotFound
-}
-
 func (m *mockTenantRepository) List(ctx context.Context, offset, limit int) ([]model.Tenant, int, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -126,7 +114,6 @@ func (m *mockTenantRepository) SetStatus(ctx context.Context, id uuid.UUID, stat
 type tenantFixture struct {
 	tenantRepo       *mockTenantRepository
 	authzRepo        *mockAuthzRepository
-	authzService     *service.AuthorizationService
 	tenantHandler    *handler.TenantHandler
 	jwtManager       *auth.JWTManager
 	sessionChecker   *mockSessionChecker
@@ -139,12 +126,9 @@ func setupTenantFixture(t *testing.T) *tenantFixture {
 
 	tenantRepo := newMockTenantRepository()
 	authzRepo := newMockAuthzRepository()
-	authzService, err := service.NewAuthorizationService(authzRepo)
-	if err != nil {
-		t.Fatalf("create authorization service: %v", err)
-	}
 
-	tenantHandler := handler.NewTenantHandler(tenantRepo, authzService)
+	tenantService, _ := service.NewTenantService(tenantRepo)
+	tenantHandler := handler.NewTenantHandler(tenantService)
 
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -188,16 +172,20 @@ func setupTenantFixture(t *testing.T) *tenantFixture {
 		t.Fatalf("create bearer middleware: %v", err)
 	}
 
+	authorizer, err := authorization.NewAuthorizer(authzRepo)
+	if err != nil {
+		t.Fatalf("create authorizer: %v", err)
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/tenants/{id}", tenantHandler.GetTenant)
-	mux.HandleFunc("PATCH /v1/tenants/{id}", tenantHandler.UpdateTenant)
+	mux.HandleFunc("GET /v1/tenants/{id}", authorizer.Require(authorization.PermTenantRead, authorization.RouteParamResolver("id"))(tenantHandler.GetTenant))
+	mux.HandleFunc("PATCH /v1/tenants/{id}", authorizer.Require("tenant.update", authorization.RouteParamResolver("id"))(tenantHandler.UpdateTenant))
 
 	appHandler := bearerMiddleware.Require(mux)
 
 	return &tenantFixture{
 		tenantRepo:       tenantRepo,
 		authzRepo:        authzRepo,
-		authzService:     authzService,
 		tenantHandler:    tenantHandler,
 		jwtManager:       jwtManager,
 		sessionChecker:   sessionChecker,
